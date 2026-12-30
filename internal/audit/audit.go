@@ -10,11 +10,19 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
 	maxAuditFieldBytes = 4096
 	maxAuditIDs        = 32
+
+	// DefaultMaxFileBytes caps a single audit log file before rotation.
+	DefaultMaxFileBytes int64 = 50 << 20
+	// DefaultMaxBackups caps how many rotated backups are retained on disk.
+	DefaultMaxBackups = 5
+
+	truncSuffix = "...[truncated]"
 )
 
 type contextKey struct{}
@@ -83,6 +91,134 @@ func (w *reportingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+type rotatingFileWriter struct {
+	mu         sync.Mutex
+	path       string
+	maxBytes   int64
+	maxBackups int
+	file       *os.File
+	size       int64
+	closed     bool
+}
+
+func newRotatingFileWriter(path string, maxBytes int64, maxBackups int) (*rotatingFileWriter, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxFileBytes
+	}
+	if maxBackups < 0 {
+		maxBackups = 0
+	}
+	f, size, err := openSafeRegularAppend(path)
+	if err != nil {
+		return nil, err
+	}
+	return &rotatingFileWriter{
+		path:       path,
+		maxBytes:   maxBytes,
+		maxBackups: maxBackups,
+		file:       f,
+		size:       size,
+	}, nil
+}
+
+func (w *rotatingFileWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return 0, os.ErrClosed
+	}
+	if w.size > 0 && w.size+int64(len(p)) > w.maxBytes {
+		if err := w.rotateLocked(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := w.file.Write(p)
+	w.size += int64(n)
+	return n, err
+}
+
+func (w *rotatingFileWriter) rotateLocked() error {
+	if w.file != nil {
+		_ = w.file.Close()
+		w.file = nil
+	}
+	if w.maxBackups == 0 {
+		_ = os.Remove(w.path)
+	} else {
+		oldest := fmt.Sprintf("%s.%d", w.path, w.maxBackups)
+		_ = os.Remove(oldest)
+		for i := w.maxBackups - 1; i >= 1; i-- {
+			src := fmt.Sprintf("%s.%d", w.path, i)
+			dst := fmt.Sprintf("%s.%d", w.path, i+1)
+			if _, err := os.Lstat(src); err == nil {
+				_ = os.Rename(src, dst)
+			}
+		}
+		_ = os.Rename(w.path, fmt.Sprintf("%s.1", w.path))
+	}
+	f, size, err := openSafeRegularAppend(w.path)
+	if err != nil {
+		return err
+	}
+	w.file = f
+	w.size = size
+	return nil
+}
+
+func (w *rotatingFileWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	if w.file != nil {
+		err := w.file.Close()
+		w.file = nil
+		return err
+	}
+	return nil
+}
+
+// openSafeRegularAppend validates path and opens a regular file in append mode (0600 on Unix).
+// Symlinks, directories, FIFOs, sockets, and device nodes are rejected before and after opening.
+func openSafeRegularAppend(filePath string) (*os.File, int64, error) {
+	if dir := filepath.Dir(filePath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, 0, fmt.Errorf("create audit log dir %q: %w", dir, err)
+		}
+	}
+
+	if info, err := os.Lstat(filePath); err == nil {
+		if !info.Mode().IsRegular() {
+			return nil, 0, fmt.Errorf("audit log path %q must be a regular file", filePath)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, 0, fmt.Errorf("stat audit log %q: %w", filePath, err)
+	}
+
+	f, err := openAppendNoFollow(filePath)
+	if err != nil {
+		return nil, 0, fmt.Errorf("open audit log %q: %w", filePath, err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("stat opened audit log %q: %w", filePath, err)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("audit log path %q must be a regular file", filePath)
+	}
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return nil, 0, fmt.Errorf("chmod audit log %q: %w", filePath, err)
+		}
+	}
+	return f, info.Size(), nil
+}
+
 // New creates a Logger writing JSON lines to w.
 func New(w io.Writer) *Logger {
 	var target io.Writer = w
@@ -95,9 +231,13 @@ func New(w io.Writer) *Logger {
 	return &Logger{slog: slog.New(h)}
 }
 
-// NewFromPath opens path in append mode (0600, refusing symlinks and expanding ~/)
-// or defaults to os.Stderr when empty.
+// NewFromPath opens path in bounded rotating append mode (refusing non-regular files such as
+// symlinks, directories, and FIFOs; 0600 on Unix; expanding ~/) or defaults to os.Stderr when empty.
 func NewFromPath(filePath string) (*Logger, func() error, error) {
+	return newFromPathWithLimits(filePath, DefaultMaxFileBytes, DefaultMaxBackups)
+}
+
+func newFromPathWithLimits(filePath string, maxBytes int64, maxBackups int) (*Logger, func() error, error) {
 	filePath = strings.TrimSpace(filePath)
 	if filePath == "" {
 		return New(os.Stderr), func() error { return nil }, nil
@@ -107,44 +247,11 @@ func NewFromPath(filePath string) (*Logger, func() error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-
-	if dir := filepath.Dir(filePath); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, nil, fmt.Errorf("create audit log dir %q: %w", dir, err)
-		}
-	}
-
-	if info, err := os.Lstat(filePath); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, nil, fmt.Errorf("audit log path %q must not be a symlink", filePath)
-		}
-		if info.IsDir() {
-			return nil, nil, fmt.Errorf("audit log path %q is a directory", filePath)
-		}
-	} else if !os.IsNotExist(err) {
-		return nil, nil, fmt.Errorf("stat audit log %q: %w", filePath, err)
-	}
-
-	f, err := openAppendNoFollow(filePath)
+	rw, err := newRotatingFileWriter(filePath, maxBytes, maxBackups)
 	if err != nil {
-		return nil, nil, fmt.Errorf("open audit log %q: %w", filePath, err)
+		return nil, nil, err
 	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, fmt.Errorf("stat opened audit log %q: %w", filePath, err)
-	}
-	if !info.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, nil, fmt.Errorf("audit log path %q must be a regular file", filePath)
-	}
-	if runtime.GOOS != "windows" {
-		if err := f.Chmod(0o600); err != nil {
-			_ = f.Close()
-			return nil, nil, fmt.Errorf("chmod audit log %q: %w", filePath, err)
-		}
-	}
-	return New(f), f.Close, nil
+	return New(rw), rw.Close, nil
 }
 
 // Log emits a structured JSON audit log entry with bounded field sizes.
@@ -223,9 +330,31 @@ func expandHome(p string) (string, error) {
 	return p, nil
 }
 
+// clampField truncates s so the returned UTF-8 string never exceeds maxBytes in byte length
+// and never splits a multi-byte UTF-8 rune.
 func clampField(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
 	if len(s) <= maxBytes {
 		return s
 	}
-	return s[:maxBytes] + "...[truncated]"
+	if maxBytes <= len(truncSuffix) {
+		return cutUTF8Bytes(s, maxBytes)
+	}
+	return cutUTF8Bytes(s, maxBytes-len(truncSuffix)) + truncSuffix
+}
+
+func cutUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

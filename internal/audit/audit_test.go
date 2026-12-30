@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestLoggerWritesStructuredJSON(t *testing.T) {
@@ -86,5 +88,50 @@ func TestNewFromPathSecurity(t *testing.T) {
 		if _, _, err := NewFromPath(link); err == nil {
 			t.Fatal("expected error for symlink audit path")
 		}
+
+		fifoPath := filepath.Join(dir, "pipe.jsonl")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		if _, _, err := NewFromPath(fifoPath); err == nil {
+			t.Fatal("expected error for FIFO audit path without blocking")
+		}
+	}
+}
+
+func TestClampFieldUTF8AndByteCap(t *testing.T) {
+	input := strings.Repeat("中文", 40) // 240 bytes
+	for _, limit := range []int{5, 14, 20, 31, 64} {
+		got := clampField(input, limit)
+		if len(got) > limit {
+			t.Fatalf("limit=%d: len(got)=%d exceeds limit (%q)", limit, len(got), got)
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("limit=%d: invalid UTF-8 output %q", limit, got)
+		}
+	}
+}
+
+func TestAuditLogBoundedRotation(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "rot.jsonl")
+	l, closeFn, err := newFromPathWithLimits(logPath, 256, 2)
+	if err != nil {
+		t.Fatalf("newFromPathWithLimits: %v", err)
+	}
+	defer closeFn()
+
+	for i := range 20 {
+		l.Log(context.Background(), Event{
+			Tool:    "search_messages",
+			Query:   strings.Repeat("q", 80),
+			Allowed: i%2 == 0,
+		})
+	}
+	if _, err := os.Stat(logPath + ".1"); err != nil {
+		t.Fatalf("expected rotated backup .1: %v", err)
+	}
+	if _, err := os.Stat(logPath + ".3"); !os.IsNotExist(err) {
+		t.Fatalf("expected at most 2 backups, found .3")
 	}
 }
