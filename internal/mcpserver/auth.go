@@ -30,11 +30,11 @@ const (
 )
 
 type hashedStaticToken struct {
-	name        string
-	hash        [32]byte
-	fingerprint string
-	master      bool
-	chatIDs     []int64
+	name    string
+	hash    [32]byte
+	hashHex string
+	master  bool
+	chatIDs []int64
 }
 
 // AuthConfig configures fail-closed authentication for the MCP endpoint.
@@ -122,11 +122,11 @@ func NewAuthenticator(cfg AuthConfig) (*Authenticator, error) {
 		seenNames[name] = struct{}{}
 		sum := sha256.Sum256([]byte(tc.Token))
 		a.staticTokens = append(a.staticTokens, hashedStaticToken{
-			name:        name,
-			hash:        sum,
-			fingerprint: hex.EncodeToString(sum[:16]),
-			master:      tc.Master,
-			chatIDs:     chats,
+			name:    name,
+			hash:    sum,
+			hashHex: hex.EncodeToString(sum[:]),
+			master:  tc.Master,
+			chatIDs: chats,
 		})
 	}
 	return a, nil
@@ -272,6 +272,13 @@ func (a *Authenticator) authenticateSecret(ctx context.Context, secret string) (
 	return Principal{}, false
 }
 
+func (a *Authenticator) staticTokenFingerprint(st hashedStaticToken) (string, bool) {
+	if a.oauth == nil {
+		return "", false
+	}
+	return a.oauth.Fingerprint("static:"+st.name, st.hashHex), true
+}
+
 // VerifySecretForOAuth validates ONLY scoped non-master credentials (non-master [[mcp.tokens]]
 // and DB sub-API keys) entered on the OAuth consent page, preventing master credentials from
 // bypassing mcp.oauth.allowed_chats restrictions.
@@ -287,11 +294,15 @@ func (a *Authenticator) VerifySecretForOAuth(ctx context.Context, secret string)
 			if st.master || len(st.chatIDs) == 0 {
 				return oauth.Grant{}, false
 			}
+			fp, ok := a.staticTokenFingerprint(st)
+			if !ok {
+				return oauth.Grant{}, false
+			}
 			return oauth.Grant{
 				Subject:          "token:" + st.name,
 				Master:           false,
 				StaticTokenName:  st.name,
-				TokenFingerprint: st.fingerprint,
+				TokenFingerprint: fp,
 				AllowedChatIDs:   append([]int64(nil), st.chatIDs...),
 			}, true
 		}
@@ -342,6 +353,9 @@ func (a *Authenticator) ResolveOAuthRefreshGrant(ctx context.Context, g oauth.Gr
 	}
 
 	if g.StaticTokenName != "" || strings.HasPrefix(g.Subject, "token:") {
+		if g.TokenFingerprint == "" {
+			return oauth.Grant{}, false
+		}
 		name := g.StaticTokenName
 		if name == "" {
 			name = strings.TrimPrefix(g.Subject, "token:")
@@ -350,7 +364,8 @@ func (a *Authenticator) ResolveOAuthRefreshGrant(ctx context.Context, g oauth.Gr
 			if st.name != name {
 				continue
 			}
-			if g.TokenFingerprint != "" && subtle.ConstantTimeCompare([]byte(g.TokenFingerprint), []byte(st.fingerprint)) != 1 {
+			expectedFP, ok := a.staticTokenFingerprint(st)
+			if !ok || subtle.ConstantTimeCompare([]byte(g.TokenFingerprint), []byte(expectedFP)) != 1 {
 				return oauth.Grant{}, false
 			}
 			if !st.master && len(st.chatIDs) == 0 {
@@ -358,7 +373,7 @@ func (a *Authenticator) ResolveOAuthRefreshGrant(ctx context.Context, g oauth.Gr
 			}
 			g.Subject = "token:" + st.name
 			g.StaticTokenName = st.name
-			g.TokenFingerprint = st.fingerprint
+			g.TokenFingerprint = expectedFP
 			g.Master = st.master
 			g.AllowedChatIDs = append([]int64(nil), st.chatIDs...)
 			return g, true
@@ -478,6 +493,9 @@ func failClosedAuthMiddleware(opts HTTPOptions, next http.Handler) http.Handler 
 		(oauthSrv != nil && oauthSrv.TrustProxyHeaders())
 
 	failLimiter := oauth.NewIPRateLimiter(20, 20.0/60.0)
+	// Throttle repeated 429 audit log lines per IP so unauthenticated floods cannot
+	// churn through rotated audit logs and evict legitimate records.
+	rateLimitAuditGate := oauth.NewIPRateLimiter(1, 1.0/60.0)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setMCPCORSHeaders(w)
@@ -491,7 +509,9 @@ func failClosedAuthMiddleware(opts HTTPOptions, next http.Handler) http.Handler 
 		// Gate on the auth-failure limiter BEFORE any token parsing, hashing, or DB lookup
 		// so an exhausted caller cannot brute-force or burn CPU/SQLite cycles.
 		if limited, retryAfter := failLimiter.IsLimited(clientIP); limited {
-			logAuthFailure(r, auditLogger, clientIP, "auth failure rate limit exceeded")
+			if ok, _ := rateLimitAuditGate.Allow(clientIP); ok {
+				logAuthFailure(r, auditLogger, clientIP, "auth failure rate limit exceeded")
+			}
 			writeTooManyRequests(w, retryAfter)
 			return
 		}
@@ -506,7 +526,9 @@ func failClosedAuthMiddleware(opts HTTPOptions, next http.Handler) http.Handler 
 		provided, ok := extractBearerToken(r.Header.Get("Authorization"))
 		if !ok {
 			if allowed, retryAfter := failLimiter.Allow(clientIP); !allowed {
-				logAuthFailure(r, auditLogger, clientIP, "auth failure rate limit exceeded")
+				if ok, _ := rateLimitAuditGate.Allow(clientIP); ok {
+					logAuthFailure(r, auditLogger, clientIP, "auth failure rate limit exceeded")
+				}
 				writeTooManyRequests(w, retryAfter)
 				return
 			}
@@ -518,7 +540,9 @@ func failClosedAuthMiddleware(opts HTTPOptions, next http.Handler) http.Handler 
 		principal, scopes, authorized := authenticator.AuthenticateRequest(r, provided)
 		if !authorized {
 			if allowed, retryAfter := failLimiter.Allow(clientIP); !allowed {
-				logAuthFailure(r, auditLogger, clientIP, "auth failure rate limit exceeded")
+				if ok, _ := rateLimitAuditGate.Allow(clientIP); ok {
+					logAuthFailure(r, auditLogger, clientIP, "auth failure rate limit exceeded")
+				}
 				writeTooManyRequests(w, retryAfter)
 				return
 			}

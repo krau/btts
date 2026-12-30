@@ -194,15 +194,25 @@ func (s *HTTPServer) Err() <-chan error {
 	return s.errCh
 }
 
-// Shutdown cancels long-lived stream contexts (such as SSE), drains in-flight requests,
-// and waits for Serve to exit before returning.
+// Shutdown drains in-flight requests first, then cancels long-lived stream contexts
+// (such as SSE) if shutdown has not completed within a brief grace period, and waits
+// for Serve to exit before returning.
 func (s *HTTPServer) Shutdown(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
 	s.once.Do(func() {
-		s.cancelBase()
+		drainGrace := 2 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			if half := time.Until(deadline) / 2; half < drainGrace {
+				drainGrace = max(half, 100*time.Millisecond)
+			}
+		}
+		timer := time.AfterFunc(drainGrace, s.cancelBase)
+		defer timer.Stop()
+
 		s.shutErr = s.srv.Shutdown(ctx)
+		s.cancelBase()
 		<-s.done
 	})
 	return s.shutErr
@@ -218,7 +228,6 @@ func (r *Runtime) ServeStandalone(addr string) (*HTTPServer, error) {
 	httpSrv := &http.Server{
 		Handler:           NewHTTPHandler(r.Server, r.HTTPOptions),
 		ReadHeaderTimeout: 15 * time.Second,
-		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		BaseContext: func(net.Listener) context.Context {
 			return baseCtx

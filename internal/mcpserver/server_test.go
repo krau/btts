@@ -985,6 +985,15 @@ func TestStaticTokenOAuthRevocationAndMasterBlockedOnScopedConsent(t *testing.T)
 	if _, _, ok := auth3.AuthenticateRequest(req, accessTok); ok {
 		t.Fatal("expected rotated/revoked static OAuth token to be rejected immediately")
 	}
+
+	// Empty-fingerprint legacy static token grant must be rejected.
+	if _, ok := auth2.ResolveOAuthRefreshGrant(context.Background(), oauth.Grant{
+		Subject:         "token:team-x",
+		StaticTokenName: "team-x",
+		AllowedChatIDs:  []int64{100},
+	}); ok {
+		t.Fatal("expected empty-fingerprint static token grant to be rejected")
+	}
 }
 
 func TestSearchModeEmptyQueryAndKeywordOnlyChatHandling(t *testing.T) {
