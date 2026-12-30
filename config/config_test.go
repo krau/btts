@@ -80,6 +80,8 @@ func TestNormalizeDefaults(t *testing.T) {
 		C.MCP.MaxSearchLimit != 50 ||
 		C.MCP.SnippetMaxRunes != 240 ||
 		C.MCP.MaxContextWindow != 10 ||
+		C.MCP.AttachmentSignedURL ||
+		C.MCP.AttachmentSignedURLTTL != 5*time.Minute ||
 		C.MCP.OAuth.AccessTokenTTL != time.Hour ||
 		C.MCP.OAuth.RefreshTokenTTL != 30*24*time.Hour {
 		t.Fatalf("unexpected defaults: enrich=%+v mcp=%+v", C.Enrich, C.MCP)
@@ -122,6 +124,9 @@ refresh_rotation_leeway = "5m"
 	if C.Api.EnableDocs {
 		t.Fatal("api.enable_docs should default to false")
 	}
+	if C.MCP.AttachmentSignedURL || C.MCP.AttachmentSignedURLTTL != 5*time.Minute {
+		t.Fatalf("mcp.attachment_signed_url should default to false (ttl=5m), got %+v", C.MCP)
+	}
 	if !C.MCP.Enable || !C.MCP.AllowAPIKey || C.MCP.AuditLog != "data/logs/mcp_audit.jsonl" {
 		t.Fatalf("unexpected mcp config: %+v", C.MCP)
 	}
@@ -153,10 +158,13 @@ func TestInitRespectsEnvOverridesWhenOmittedFromTOML(t *testing.T) {
 	t.Setenv("BTTS_MCP_OAUTH_PUBLIC_URL", "https://env.example.com")
 	t.Setenv("BTTS_MCP_OAUTH_ALLOWED_CHATS", "100, 200")
 	t.Setenv("BTTS_MCP_OAUTH_STATIC_REDIRECT_URIS", "https://a.example/cb,https://b.example/cb")
+	t.Setenv("BTTS_MCP_ATTACHMENT_SIGNED_URL", "true")
+	t.Setenv("BTTS_MCP_ATTACHMENT_SIGNED_URL_TTL", "2m")
 
 	Init()
 	if !C.Api.EnableDocs || !C.MCP.Enable || C.MCP.Addr != "127.0.0.1:41234" ||
 		C.MCP.AuthToken != "env-master-tok" || C.MCP.AuditLog != "data/logs/env_audit.jsonl" ||
+		!C.MCP.AttachmentSignedURL || C.MCP.AttachmentSignedURLTTL != 2*time.Minute ||
 		C.MCP.OAuth.SigningSecret != "env-signing-sec" || C.MCP.OAuth.PublicURL != "https://env.example.com" ||
 		C.MCP.OAuth.StateFile != "data/mcp_oauth_state.json" {
 		t.Fatalf("env overrides were not applied: api=%+v mcp=%+v", C.Api, C.MCP)

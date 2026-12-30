@@ -5,13 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/krau/btts/config"
 	"github.com/krau/btts/internal/audit"
 	"github.com/krau/btts/service/agent"
 	"github.com/krau/btts/types"
@@ -481,5 +486,221 @@ func TestGetAttachmentImageTextPaginationAndRejections(t *testing.T) {
 
 	if !strings.Contains(auditBuf.String(), `"tool":"get_attachment"`) {
 		t.Fatalf("expected get_attachment entries in audit log: %s", auditBuf.String())
+	}
+}
+
+func TestAttachmentSignedURLDisabledByDefaultAndEndToEndDownload(t *testing.T) {
+	searcher, store := newTestFixtures()
+	jpegBytes := []byte("\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9")
+	htmlText := []byte("<html><script>alert(1)</script></html>")
+
+	loader := &fakeAttachmentLoader{
+		entries: map[string]fakeAttachmentEntry{
+			"100:1": {
+				meta: &AttachmentMeta{
+					ChatID:      100,
+					MessageID:   1,
+					FileName:    "photo_1.jpg",
+					MIMEType:    "image/jpeg",
+					Size:        int64(len(jpegBytes)),
+					MessageType: types.MessageTypePhoto,
+					IsPhoto:     true,
+				},
+				data: jpegBytes,
+			},
+			"100:2": {
+				meta: &AttachmentMeta{
+					ChatID:      100,
+					MessageID:   2,
+					FileName:    `evil"name.html`,
+					MIMEType:    "text/html",
+					Size:        int64(len(htmlText)),
+					MessageType: types.MessageTypeDocument,
+				},
+				data: htmlText,
+			},
+			"100:3": {
+				meta: &AttachmentMeta{
+					ChatID:      100,
+					MessageID:   3,
+					FileName:    "backup.zip",
+					MIMEType:    "application/zip",
+					Size:        10 << 20,
+					MessageType: types.MessageTypeDocument,
+				},
+				data: []byte("never"),
+			},
+		},
+	}
+
+	// 1. Default-off: BuildRuntime must NOT expose /mcp/attachment or emit download_url.
+	var cfgOff config.AppConfig
+	cfgOff.MCP.Enable = true
+	cfgOff.MCP.Addr = "127.0.0.1:0"
+	cfgOff.MCP.AuthToken = "master-token-off"
+	cfgOff.MCP.Stateless = true
+	cfgOff.MCP.DisableLocalhostProtection = true
+	rtOff, err := BuildRuntime(cfgOff, searcher, store, loader, "test")
+	if err != nil {
+		t.Fatalf("BuildRuntime off: %v", err)
+	}
+	defer rtOff.Close()
+	if rtOff.HTTPOptions.AttachmentDownload != nil {
+		t.Fatal("AttachmentDownload handler must be nil when attachment_signed_url is false")
+	}
+	tsOff := httptest.NewServer(NewHTTPHandler(rtOff.Server, rtOff.HTTPOptions))
+	defer tsOff.Close()
+	resp404, err := http.Get(tsOff.URL + "/mcp/attachment?token=anything")
+	if err != nil {
+		t.Fatalf("GET /mcp/attachment when disabled: %v", err)
+	}
+	resp404.Body.Close()
+	if resp404.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 when attachment_signed_url=false, got %d", resp404.StatusCode)
+	}
+
+	// 2. Enabled: mint signed URLs via get_attachment and verify download, headers, tampering, and expiry.
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	var auditBuf bytes.Buffer
+	signer := NewAttachmentURLSigner("https://btts.example.test", "test-signing-secret-0123456789abcdef", 5*time.Minute)
+	signer.now = func() time.Time { return now }
+
+	deps := Dependencies{
+		Searcher:         searcher,
+		Store:            store,
+		Attachments:      loader,
+		AttachmentSigner: signer,
+		Audit:            audit.New(&auditBuf),
+	}
+	srv := New(deps)
+	dlHandler := NewAttachmentDownloadHandler(deps, signer, false)
+	mux := http.NewServeMux()
+	mux.Handle("GET "+attachmentSignedPath, dlHandler)
+	dlServer := httptest.NewServer(mux)
+	defer dlServer.Close()
+
+	// Point signer baseURL at test HTTP server so returned download_url can be fetched directly.
+	signer.baseURL = dlServer.URL
+
+	ctx := WithPrincipal(context.Background(), Principal{
+		ClientID: "oauth:testclient(admin)",
+		AuthType: "oauth",
+		Master:   true,
+	})
+	ct, st := mcp.NewInMemoryTransports()
+	ss, err := srv.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer ss.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0"}, nil)
+	sess, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer sess.Close()
+
+	// Image gets signed download_url + expires_at.
+	res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_attachment",
+		Arguments: map[string]any{"chat_id": 100, "msg_id": 1},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("get_attachment image failed: err=%v res=%+v", err, res)
+	}
+	outImg := decodeAttachmentText(t, res)
+	if !strings.HasPrefix(outImg.DownloadURL, dlServer.URL+"/mcp/attachment?token=") || outImg.DownloadURLExpiresAt == "" {
+		t.Fatalf("expected signed download_url and expires_at, got %+v", outImg)
+	}
+
+	// Fetch signed image URL without any Bearer header.
+	resp, err := http.Get(outImg.DownloadURL)
+	if err != nil {
+		t.Fatalf("GET signed image URL: %v", err)
+	}
+	gotBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for signed image, got %d (%s)", resp.StatusCode, string(gotBody))
+	}
+	if !bytes.Equal(gotBody, jpegBytes) {
+		t.Fatalf("downloaded image bytes mismatch")
+	}
+	if resp.Header.Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("Content-Type = %q, want image/jpeg", resp.Header.Get("Content-Type"))
+	}
+	if !strings.HasPrefix(resp.Header.Get("Content-Disposition"), `inline; filename="photo_1.jpg"`) {
+		t.Fatalf("unexpected Content-Disposition: %q", resp.Header.Get("Content-Disposition"))
+	}
+	if resp.Header.Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(resp.Header.Get("Content-Security-Policy"), "sandbox") || resp.Header.Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("missing security headers: %+v", resp.Header)
+	}
+
+	// HTML text file gets signed download_url, but is served safely as text/plain + attachment!
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_attachment",
+		Arguments: map[string]any{"chat_id": 100, "msg_id": 2},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("get_attachment html failed: err=%v res=%+v", err, res)
+	}
+	outHTML := decodeAttachmentText(t, res)
+	if outHTML.DownloadURL == "" {
+		t.Fatalf("expected download_url for small text file, got %+v", outHTML)
+	}
+	resp, err = http.Get(outHTML.DownloadURL)
+	if err != nil {
+		t.Fatalf("GET signed text URL: %v", err)
+	}
+	gotHTML, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(gotHTML, htmlText) {
+		t.Fatalf("signed text download failed: status=%d body=%q", resp.StatusCode, string(gotHTML))
+	}
+	if resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" {
+		t.Fatalf("HTML text attachment must be served as text/plain; charset=utf-8, got %q", resp.Header.Get("Content-Type"))
+	}
+	if !strings.HasPrefix(resp.Header.Get("Content-Disposition"), `attachment; filename="evilname.html"`) {
+		t.Fatalf("unexpected Content-Disposition for HTML text: %q", resp.Header.Get("Content-Disposition"))
+	}
+
+	// Rejected archive must NOT get a download_url.
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_attachment",
+		Arguments: map[string]any{"chat_id": 100, "msg_id": 3},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("get_attachment zip failed: err=%v res=%+v", err, res)
+	}
+	outZip := decodeAttachmentText(t, res)
+	if outZip.Status != "rejected" || outZip.DownloadURL != "" || outZip.DownloadURLExpiresAt != "" {
+		t.Fatalf("rejected archive must not receive download_url: %+v", outZip)
+	}
+
+	// Tampered token must return 403.
+	resp, err = http.Get(outImg.DownloadURL + "tampered")
+	if err != nil {
+		t.Fatalf("GET tampered URL: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for tampered token, got %d", resp.StatusCode)
+	}
+
+	// Expired token must return 403.
+	now = now.Add(6 * time.Minute)
+	resp, err = http.Get(outImg.DownloadURL)
+	if err != nil {
+		t.Fatalf("GET expired URL: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for expired token, got %d", resp.StatusCode)
+	}
+
+	// Audit log must record get_attachment_download with signed-url auth_type and original subject.
+	auditText := auditBuf.String()
+	if !strings.Contains(auditText, `"tool":"get_attachment_download"`) || !strings.Contains(auditText, `"auth_type":"signed-url"`) || !strings.Contains(auditText, `"client_id":"oauth:testclient(admin)"`) {
+		t.Fatalf("missing expected audit fields: %s", auditText)
 	}
 }

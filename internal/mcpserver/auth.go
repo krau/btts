@@ -399,6 +399,8 @@ func (a *Authenticator) ResolveOAuthRefreshGrant(ctx context.Context, g oauth.Gr
 type HTTPOptions struct {
 	Authenticator              *Authenticator
 	OAuth                      *oauth.Server
+	PublicURL                  string
+	AttachmentDownload         http.Handler
 	TrustProxyHeaders          bool
 	Stateless                  bool
 	DisableLocalhostProtection bool
@@ -435,12 +437,14 @@ func RegisterRoutes(mux *http.ServeMux, server *mcp.Server, opts HTTPOptions) {
 			}
 			scopes, _ := ctx.Value(scopesContextKey{}).([]string)
 			meta := audit.RequestMetaFromContext(ctx)
+			origin, _ := ctx.Value(requestOriginContextKey{}).(string)
 			return &sdkauth.TokenInfo{
 				UserID: p.ClientID,
 				Scopes: scopes,
 				Extra: map[string]any{
-					tokenInfoPrincipalKey:  p,
-					tokenInfoRemoteAddrKey: meta.RemoteAddr,
+					tokenInfoPrincipalKey:     p,
+					tokenInfoRemoteAddrKey:    meta.RemoteAddr,
+					tokenInfoRequestOriginKey: origin,
 				},
 			}, nil
 		},
@@ -452,6 +456,9 @@ func RegisterRoutes(mux *http.ServeMux, server *mcp.Server, opts HTTPOptions) {
 
 	protected := failClosedAuthMiddleware(opts, sdkTokenBridge(mcpHandler))
 	mux.Handle("/mcp", protected)
+	if opts.AttachmentDownload != nil {
+		mux.Handle("GET "+attachmentSignedPath, opts.AttachmentDownload)
+	}
 
 	oauthSrv := opts.OAuth
 	if oauthSrv == nil && opts.Authenticator != nil {
@@ -557,6 +564,7 @@ func failClosedAuthMiddleware(opts HTTPOptions, next http.Handler) http.Handler 
 			RemoteAddr: clientIP,
 		})
 		ctx = WithPrincipal(ctx, principal)
+		ctx = WithRequestOrigin(ctx, oauth.RequestOrigin(r, opts.PublicURL, trustProxy))
 		ctx = context.WithValue(ctx, scopesContextKey{}, scopes)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})

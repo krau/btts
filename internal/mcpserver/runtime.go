@@ -146,7 +146,7 @@ func BuildRuntime(cfg config.AppConfig, searcher engine.Searcher, store Store, a
 		return nil, errors.New("mcp requires at least one authentication method (configure mcp.auth_token, mcp.tokens, mcp.oauth, or enable mcp.allow_api_key)")
 	}
 
-	srv := New(Dependencies{
+	deps := Dependencies{
 		Searcher:    searcher,
 		Store:       store,
 		Attachments: attachments,
@@ -161,13 +161,31 @@ func BuildRuntime(cfg config.AppConfig, searcher engine.Searcher, store Store, a
 			MaxContextWindow:     cfg.MCP.MaxContextWindow,
 			OCREnabled:           cfg.Ocr.Enable,
 		},
-	})
+	}
+
+	var attachmentDownloadHandler http.Handler
+	if cfg.MCP.AttachmentSignedURL {
+		signSecret := strings.TrimSpace(cfg.MCP.OAuth.SigningSecret)
+		if signSecret == "" {
+			signSecret = strings.TrimSpace(cfg.MCP.AuthToken)
+		}
+		if signSecret == "" && cfg.MCP.AllowAPIKey {
+			signSecret = strings.TrimSpace(cfg.Api.Key)
+		}
+		signer := NewAttachmentURLSigner(cfg.MCP.OAuth.PublicURL, signSecret, cfg.MCP.AttachmentSignedURLTTL)
+		deps.AttachmentSigner = signer
+		attachmentDownloadHandler = NewAttachmentDownloadHandler(deps, signer, cfg.MCP.TrustProxyHeaders)
+	}
+
+	srv := New(deps)
 
 	return &Runtime{
 		Server: srv,
 		HTTPOptions: HTTPOptions{
 			Authenticator:              auth,
 			OAuth:                      oauthSrv,
+			PublicURL:                  cfg.MCP.OAuth.PublicURL,
+			AttachmentDownload:         attachmentDownloadHandler,
 			TrustProxyHeaders:          cfg.MCP.TrustProxyHeaders,
 			Stateless:                  cfg.MCP.Stateless,
 			DisableLocalhostProtection: cfg.MCP.DisableLocalhostProtection,

@@ -285,6 +285,9 @@ snippet_max_runes = 240
 default_context_before = 2
 default_context_after = 2
 max_context_window = 10
+# 默认关闭；开启后 get_attachment 返回的元信息中会附带短时效 HMAC 签名下载直链（/mcp/attachment）
+attachment_signed_url = false
+attachment_signed_url_ttl = "5m"
 
 # 可选静态受限凭证（按 chat_ids 限制可见会话）
 # [[mcp.tokens]]

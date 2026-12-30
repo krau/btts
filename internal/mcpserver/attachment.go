@@ -77,10 +77,12 @@ type GetAttachmentOutput struct {
 	DurationSec    int    `json:"duration_sec,omitempty"`
 	AudioTitle     string `json:"audio_title,omitempty"`
 	AudioPerformer string `json:"audio_performer,omitempty"`
-	Caption        string `json:"caption,omitempty"`
-	Link           string `json:"link"`
-	Reason         string `json:"reason,omitempty"`
-	Note           string `json:"note,omitempty"`
+	Caption              string `json:"caption,omitempty"`
+	Link                 string `json:"link"`
+	DownloadURL          string `json:"download_url,omitempty"`
+	DownloadURLExpiresAt string `json:"download_url_expires_at,omitempty"`
+	Reason               string `json:"reason,omitempty"`
+	Note                 string `json:"note,omitempty"`
 
 	Content    string `json:"content,omitempty"`
 	Page       int    `json:"page,omitempty"`
@@ -347,6 +349,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				out.FileName = alignPhotoExtension(out.FileName, detectedMIME)
 			}
 			out.Status = "ok"
+			attachSignedDownloadURL(ctx, req, deps.AttachmentSigner, principal.ClientID, in.ChatID, in.MsgID, "image", deps.Options.MaxImageBytes, &out)
 
 			metaJSON, _ := json.Marshal(out)
 			res := &mcp.CallToolResult{
@@ -466,6 +469,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 			if out.HasMore {
 				out.NextPage = page + 1
 			}
+			attachSignedDownloadURL(ctx, req, deps.AttachmentSigner, principal.ClientID, in.ChatID, in.MsgID, "text", deps.Options.MaxTextBytes, &out)
 			deps.Audit.Log(ctx, audit.Event{
 				Tool:       "get_attachment",
 				ChatIDs:    []int64{in.ChatID},
@@ -499,6 +503,18 @@ func attachmentTextResult(out GetAttachmentOutput) *mcp.CallToolResult {
 			&mcp.TextContent{Text: string(b)},
 		},
 	}
+}
+
+func attachSignedDownloadURL(ctx context.Context, req *mcp.CallToolRequest, signer *AttachmentURLSigner, subject string, chatID int64, msgID int, category string, maxBytes int64, out *GetAttachmentOutput) {
+	if signer == nil || out == nil {
+		return
+	}
+	signedURL, expiresAt, err := signer.Sign(requestOriginFromCall(ctx, req), chatID, msgID, category, maxBytes, subject)
+	if err != nil || signedURL == "" {
+		return
+	}
+	out.DownloadURL = signedURL
+	out.DownloadURLExpiresAt = expiresAt.UTC().Format(time.RFC3339)
 }
 
 func alignPhotoExtension(name, mimeType string) string {

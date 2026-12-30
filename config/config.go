@@ -66,6 +66,8 @@ type AppConfig struct {
 		DefaultContextBefore       int              `toml:"default_context_before" mapstructure:"default_context_before"`
 		DefaultContextAfter        int              `toml:"default_context_after" mapstructure:"default_context_after"`
 		MaxContextWindow           int              `toml:"max_context_window" mapstructure:"max_context_window"`
+		AttachmentSignedURL        bool             `toml:"attachment_signed_url" mapstructure:"attachment_signed_url"`
+		AttachmentSignedURLTTL     time.Duration    `toml:"attachment_signed_url_ttl" mapstructure:"attachment_signed_url_ttl"`
 		OAuth                      MCPOAuthConfig   `toml:"oauth" mapstructure:"oauth"`
 	} `toml:"mcp" mapstructure:"mcp"`
 	FileCache struct {
@@ -241,6 +243,8 @@ func Init() {
 	viper.SetDefault("mcp.default_context_before", 2)
 	viper.SetDefault("mcp.default_context_after", 2)
 	viper.SetDefault("mcp.max_context_window", 10)
+	viper.SetDefault("mcp.attachment_signed_url", false)
+	viper.SetDefault("mcp.attachment_signed_url_ttl", "5m")
 	viper.SetDefault("mcp.oauth.enable", false)
 	viper.SetDefault("mcp.oauth.public_url", "")
 	viper.SetDefault("mcp.oauth.admin_password", "")
@@ -415,6 +419,15 @@ func normalize() {
 	}
 	if mcpCfg.DefaultContextAfter > mcpCfg.MaxContextWindow {
 		mcpCfg.DefaultContextAfter = mcpCfg.MaxContextWindow
+	}
+	if mcpCfg.AttachmentSignedURLTTL <= 0 {
+		mcpCfg.AttachmentSignedURLTTL = 5 * time.Minute
+	}
+	if mcpCfg.AttachmentSignedURLTTL < 10*time.Second {
+		mcpCfg.AttachmentSignedURLTTL = 10 * time.Second
+	}
+	if mcpCfg.AttachmentSignedURLTTL > time.Hour {
+		mcpCfg.AttachmentSignedURLTTL = time.Hour
 	}
 	if mcpCfg.OAuth.AccessTokenTTL <= 0 {
 		mcpCfg.OAuth.AccessTokenTTL = time.Hour

@@ -436,14 +436,23 @@ func (s *Server) verifyAccessTokenWithIssuer(token, issuer string) (*VerifiedTok
 }
 
 func (s *Server) issuerForRequest(r *http.Request) string {
-	if s.publicURL != "" {
-		return s.publicURL
+	return RequestOrigin(r, s.publicURL, s.trustProxyHeaders)
+}
+
+// RequestOrigin resolves the external scheme://host for r, preferring configured publicURL
+// and otherwise falling back to trusted proxy headers (when from a trusted proxy peer) or r.Host.
+func RequestOrigin(r *http.Request, publicURL string, trustProxyHeaders bool) string {
+	if cleaned := strings.TrimRight(strings.TrimSpace(publicURL), "/"); cleaned != "" {
+		return cleaned
+	}
+	if r == nil {
+		return ""
 	}
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	trustedPeer := s.trustProxyHeaders && isTrustedProxyPeer(r.RemoteAddr)
+	trustedPeer := trustProxyHeaders && isTrustedProxyPeer(r.RemoteAddr)
 	if trustedPeer {
 		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
 			parts := strings.Split(proto, ",")

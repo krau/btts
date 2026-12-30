@@ -101,12 +101,13 @@ func normalizeOptions(opts Options) Options {
 
 // Dependencies groups components wired into the read-only BTTS MCP server.
 type Dependencies struct {
-	Searcher    engine.Searcher
-	Store       Store
-	Attachments AttachmentLoader
-	Audit       *audit.Logger
-	Version     string
-	Options     Options
+	Searcher         engine.Searcher
+	Store            Store
+	Attachments      AttachmentLoader
+	AttachmentSigner *AttachmentURLSigner
+	Audit            *audit.Logger
+	Version          string
+	Options          Options
 }
 
 type ListChatsInput struct{}
