@@ -92,11 +92,13 @@ type GetAttachmentOutput struct {
 }
 
 func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
+	// Use Out=any so go-sdk does not emit outputSchema / structuredContent on get_attachment.
+	// Several MCP clients ignore result.content (including ImageContent) whenever structuredContent is set.
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "get_attachment",
 		Description: "Read a message's media attachment from an allowed chat. Returns static images via ImageContent and small UTF-8 text/code files with pagination; rejects archives, audio/video, and large or binary files without downloading them while returning rich metadata (filename, size, MIME, dimensions/duration, and t.me link).",
 		Annotations: readOnlyAnnotations("Get Message Attachment"),
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in GetAttachmentInput) (*mcp.CallToolResult, GetAttachmentOutput, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in GetAttachmentInput) (*mcp.CallToolResult, any, error) {
 		start := time.Now()
 		principal, ctx, ok := principalFromCall(ctx, req)
 		if !ok {
@@ -109,7 +111,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				Allowed:    false,
 				Error:      err.Error(),
 			})
-			return nil, GetAttachmentOutput{}, err
+			return nil, nil, err
 		}
 		if in.ChatID <= 0 {
 			err := errors.New("chat_id must be a positive indexed chat ID")
@@ -121,7 +123,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				Allowed:    false,
 				Error:      err.Error(),
 			})
-			return nil, GetAttachmentOutput{}, err
+			return nil, nil, err
 		}
 		if in.MsgID <= 0 || in.MsgID > math.MaxInt32 {
 			err := fmt.Errorf("invalid msg_id %d (must be between 1 and %d)", in.MsgID, math.MaxInt32)
@@ -133,7 +135,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				Allowed:    false,
 				Error:      err.Error(),
 			})
-			return nil, GetAttachmentOutput{}, err
+			return nil, nil, err
 		}
 		if !principal.AllowsChat(in.ChatID) {
 			err := fmt.Errorf("chat_id %d is outside the allowed scope", in.ChatID)
@@ -145,7 +147,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				Allowed:    false,
 				Error:      err.Error(),
 			})
-			return nil, GetAttachmentOutput{}, err
+			return nil, nil, err
 		}
 		if deps.Attachments == nil {
 			err := errors.New("attachment fetching is not available")
@@ -157,7 +159,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				Allowed:    true,
 				Error:      err.Error(),
 			})
-			return nil, GetAttachmentOutput{}, err
+			return nil, nil, err
 		}
 
 		page := in.Page
@@ -174,7 +176,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				Allowed:    false,
 				Error:      err.Error(),
 			})
-			return nil, GetAttachmentOutput{}, err
+			return nil, nil, err
 		}
 		pageSize := in.PageSize
 		if pageSize == 0 {
@@ -190,7 +192,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				Allowed:    false,
 				Error:      err.Error(),
 			})
-			return nil, GetAttachmentOutput{}, err
+			return nil, nil, err
 		}
 		if pageSize > maxTextPageSize {
 			pageSize = maxTextPageSize
@@ -206,7 +208,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				Allowed:    true,
 				Error:      err.Error(),
 			})
-			return nil, GetAttachmentOutput{}, err
+			return nil, nil, err
 		}
 		chat, err := deps.Store.GetIndexChat(ctx, in.ChatID)
 		if err != nil {
@@ -218,7 +220,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				Allowed:    true,
 				Error:      err.Error(),
 			})
-			return nil, GetAttachmentOutput{}, fmt.Errorf("lookup chat: %w", err)
+			return nil, nil, fmt.Errorf("lookup chat: %w", err)
 		}
 		if chat == nil {
 			err := fmt.Errorf("chat_id %d is not an indexed chat", in.ChatID)
@@ -230,7 +232,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				Allowed:    false,
 				Error:      err.Error(),
 			})
-			return nil, GetAttachmentOutput{}, err
+			return nil, nil, err
 		}
 
 		meta, err := deps.Attachments.Inspect(ctx, in.ChatID, in.MsgID)
@@ -243,7 +245,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				Allowed:    true,
 				Error:      err.Error(),
 			})
-			return nil, GetAttachmentOutput{}, fmt.Errorf("inspect attachment: %w", err)
+			return nil, nil, fmt.Errorf("inspect attachment: %w", err)
 		}
 		if meta == nil {
 			err := fmt.Errorf("message %d in chat %d has no attachment", in.MsgID, in.ChatID)
@@ -255,7 +257,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				Allowed:    true,
 				Error:      err.Error(),
 			})
-			return nil, GetAttachmentOutput{}, err
+			return nil, nil, err
 		}
 
 		chatTitle, msgLink := formatChatTitleAndLink(chat.Title, chat.Username, in.ChatID, in.MsgID)
@@ -274,7 +276,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				DurationMS: time.Since(start).Milliseconds(),
 				Allowed:    true,
 			})
-			return nil, out, nil
+			return attachmentTextResult(out), nil, nil
 		}
 
 		switch category {
@@ -292,7 +294,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 						DurationMS: time.Since(start).Milliseconds(),
 						Allowed:    true,
 					})
-					return nil, out, nil
+					return attachmentTextResult(out), nil, nil
 				}
 				deps.Audit.Log(ctx, audit.Event{
 					Tool:       "get_attachment",
@@ -302,7 +304,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 					Allowed:    true,
 					Error:      err.Error(),
 				})
-				return nil, GetAttachmentOutput{}, fmt.Errorf("download image attachment: %w", err)
+				return nil, nil, fmt.Errorf("download image attachment: %w", err)
 			}
 			if int64(len(data)) > deps.Options.MaxImageBytes {
 				out.Status = "rejected"
@@ -317,7 +319,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 					DurationMS: time.Since(start).Milliseconds(),
 					Allowed:    true,
 				})
-				return nil, out, nil
+				return attachmentTextResult(out), nil, nil
 			}
 			if dlName != "" && out.FileName == "" {
 				out.FileName = dlName
@@ -338,19 +340,22 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 					DurationMS: time.Since(start).Milliseconds(),
 					Allowed:    true,
 				})
-				return nil, out, nil
+				return attachmentTextResult(out), nil, nil
 			}
 			out.MIMEType = detectedMIME
+			if meta.IsPhoto {
+				out.FileName = alignPhotoExtension(out.FileName, detectedMIME)
+			}
 			out.Status = "ok"
 
 			metaJSON, _ := json.Marshal(out)
 			res := &mcp.CallToolResult{
 				Content: []mcp.Content{
-					&mcp.TextContent{Text: string(metaJSON)},
 					&mcp.ImageContent{
 						Data:     data,
 						MIMEType: detectedMIME,
 					},
+					&mcp.TextContent{Text: string(metaJSON)},
 				},
 			}
 			deps.Audit.Log(ctx, audit.Event{
@@ -360,7 +365,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				DurationMS: time.Since(start).Milliseconds(),
 				Allowed:    true,
 			})
-			return res, out, nil
+			return res, nil, nil
 
 		case "text":
 			data, dlMIME, dlName, err := deps.Attachments.Download(ctx, in.ChatID, in.MsgID, deps.Options.MaxTextBytes)
@@ -376,7 +381,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 						DurationMS: time.Since(start).Milliseconds(),
 						Allowed:    true,
 					})
-					return nil, out, nil
+					return attachmentTextResult(out), nil, nil
 				}
 				deps.Audit.Log(ctx, audit.Event{
 					Tool:       "get_attachment",
@@ -386,7 +391,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 					Allowed:    true,
 					Error:      err.Error(),
 				})
-				return nil, GetAttachmentOutput{}, fmt.Errorf("download text attachment: %w", err)
+				return nil, nil, fmt.Errorf("download text attachment: %w", err)
 			}
 			if int64(len(data)) > deps.Options.MaxTextBytes {
 				out.Status = "rejected"
@@ -401,7 +406,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 					DurationMS: time.Since(start).Milliseconds(),
 					Allowed:    true,
 				})
-				return nil, out, nil
+				return attachmentTextResult(out), nil, nil
 			}
 			if dlName != "" && out.FileName == "" {
 				out.FileName = dlName
@@ -425,7 +430,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 					DurationMS: time.Since(start).Milliseconds(),
 					Allowed:    true,
 				})
-				return nil, out, nil
+				return attachmentTextResult(out), nil, nil
 			}
 
 			// Strip UTF-8 BOM if present.
@@ -446,7 +451,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 					Allowed:    false,
 					Error:      err.Error(),
 				})
-				return nil, GetAttachmentOutput{}, err
+				return nil, nil, err
 			}
 
 			startIdx := (page - 1) * pageSize
@@ -469,7 +474,7 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				Allowed:    true,
 				Truncated:  out.HasMore,
 			})
-			return nil, out, nil
+			return attachmentTextResult(out), nil, nil
 
 		default:
 			out.Status = "rejected"
@@ -482,9 +487,44 @@ func registerAttachmentTool(s *mcp.Server, deps Dependencies) {
 				DurationMS: time.Since(start).Milliseconds(),
 				Allowed:    true,
 			})
-			return nil, out, nil
+			return attachmentTextResult(out), nil, nil
 		}
 	})
+}
+
+func attachmentTextResult(out GetAttachmentOutput) *mcp.CallToolResult {
+	b, _ := json.Marshal(out)
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: string(b)},
+		},
+	}
+}
+
+func alignPhotoExtension(name, mimeType string) string {
+	var wantExt string
+	switch mimeType {
+	case "image/jpeg":
+		wantExt = ".jpg"
+	case "image/png":
+		wantExt = ".png"
+	case "image/webp":
+		wantExt = ".webp"
+	default:
+		return name
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "photo" + wantExt
+	}
+	ext := strings.ToLower(path.Ext(name))
+	if ext == wantExt || (wantExt == ".jpg" && ext == ".jpeg") {
+		return name
+	}
+	if ext != "" {
+		return strings.TrimSuffix(name, path.Ext(name)) + wantExt
+	}
+	return name + wantExt
 }
 
 func baseAttachmentOutput(meta *AttachmentMeta, chatTitle, link string) GetAttachmentOutput {

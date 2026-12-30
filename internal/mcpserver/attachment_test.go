@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -16,6 +17,24 @@ import (
 	"github.com/krau/btts/types"
 	"github.com/krau/btts/utils"
 )
+
+func decodeAttachmentText(t *testing.T, res *mcp.CallToolResult) GetAttachmentOutput {
+	t.Helper()
+	if res.StructuredContent != nil {
+		t.Fatalf("get_attachment must not set structuredContent (would shadow ImageContent in some MCP clients): %#v", res.StructuredContent)
+	}
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			var out GetAttachmentOutput
+			if err := json.Unmarshal([]byte(tc.Text), &out); err != nil {
+				t.Fatalf("unmarshal text content: %v (raw=%s)", err, tc.Text)
+			}
+			return out
+		}
+	}
+	t.Fatalf("missing TextContent in CallToolResult: %#v", res.Content)
+	return GetAttachmentOutput{}
+}
 
 type fakeAttachmentEntry struct {
 	meta *AttachmentMeta
@@ -248,7 +267,7 @@ func TestGetAttachmentImageTextPaginationAndRejections(t *testing.T) {
 	}
 	defer sess.Close()
 
-	// 1. Static image returns ImageContent + structured metadata + public t.me/devgroup/1 link.
+	// 1. Static image returns ImageContent + TextContent metadata (no structuredContent), and aligns mismatched photo extension.
 	res, err := sess.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "get_attachment",
 		Arguments: map[string]any{"chat_id": 100, "msg_id": 1},
@@ -256,18 +275,42 @@ func TestGetAttachmentImageTextPaginationAndRejections(t *testing.T) {
 	if err != nil || res.IsError {
 		t.Fatalf("image get_attachment failed: err=%v res=%+v", err, res)
 	}
-	outImg := decodeStructured[GetAttachmentOutput](t, res)
-	if outImg.Status != "ok" || outImg.Category != "image" || outImg.MIMEType != "image/png" || outImg.Link != "https://t.me/devgroup/1" || outImg.Width != 1280 {
+	outImg := decodeAttachmentText(t, res)
+	if outImg.Status != "ok" || outImg.Category != "image" || outImg.MIMEType != "image/png" || outImg.FileName != "arch.png" || outImg.Link != "https://t.me/devgroup/1" || outImg.Width != 1280 {
 		t.Fatalf("unexpected image metadata: %+v", outImg)
 	}
-	var gotImage *mcp.ImageContent
-	for _, c := range res.Content {
-		if ic, ok := c.(*mcp.ImageContent); ok {
-			gotImage = ic
-		}
+	if len(res.Content) < 2 {
+		t.Fatalf("expected ImageContent + TextContent, got %d items", len(res.Content))
 	}
-	if gotImage == nil || gotImage.MIMEType != "image/png" || !bytes.Equal(gotImage.Data, pngBytes) {
-		t.Fatalf("missing or mismatched ImageContent: %+v", gotImage)
+	gotImage, ok := res.Content[0].(*mcp.ImageContent)
+	if !ok || gotImage.MIMEType != "image/png" || !bytes.Equal(gotImage.Data, pngBytes) {
+		t.Fatalf("expected ImageContent first with matching PNG bytes, got %+v", res.Content[0])
+	}
+
+	// Verify mismatched photo extension (.png -> .jpg when actual bytes are JPEG).
+	jpegBytes := []byte("\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9")
+	loader.entries["100:12"] = fakeAttachmentEntry{
+		meta: &AttachmentMeta{
+			ChatID:      100,
+			MessageID:   12,
+			FileName:    "5019533845572816051.png",
+			MIMEType:    "image/jpeg",
+			Size:        int64(len(jpegBytes)),
+			MessageType: types.MessageTypePhoto,
+			IsPhoto:     true,
+		},
+		data: jpegBytes,
+	}
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_attachment",
+		Arguments: map[string]any{"chat_id": 100, "msg_id": 12},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("jpeg photo failed: err=%v res=%+v", err, res)
+	}
+	outJpeg := decodeAttachmentText(t, res)
+	if outJpeg.MIMEType != "image/jpeg" || outJpeg.FileName != "5019533845572816051.jpg" {
+		t.Fatalf("expected .jpg extension aligned with image/jpeg, got %+v", outJpeg)
 	}
 
 	// 2. Small text/code file (.go with octet-stream MIME) returns paginated UTF-8 text.
@@ -278,7 +321,7 @@ func TestGetAttachmentImageTextPaginationAndRejections(t *testing.T) {
 	if err != nil || res.IsError {
 		t.Fatalf("text page 1 failed: err=%v res=%+v", err, res)
 	}
-	outP1 := decodeStructured[GetAttachmentOutput](t, res)
+	outP1 := decodeAttachmentText(t, res)
 	if outP1.Status != "ok" || outP1.Category != "text" || outP1.Page != 1 || outP1.TotalPages != 3 || !outP1.HasMore || outP1.NextPage != 2 || len([]rune(outP1.Content)) != 50 {
 		t.Fatalf("unexpected text page 1: %+v", outP1)
 	}
@@ -289,7 +332,7 @@ func TestGetAttachmentImageTextPaginationAndRejections(t *testing.T) {
 	if err != nil || res.IsError {
 		t.Fatalf("text page 3 failed: err=%v res=%+v", err, res)
 	}
-	outP3 := decodeStructured[GetAttachmentOutput](t, res)
+	outP3 := decodeAttachmentText(t, res)
 	if outP3.HasMore || outP3.NextPage != 0 || len([]rune(outP3.Content)) != 30 {
 		t.Fatalf("unexpected text page 3: %+v", outP3)
 	}
@@ -324,7 +367,7 @@ func TestGetAttachmentImageTextPaginationAndRejections(t *testing.T) {
 		if err != nil || res.IsError {
 			t.Fatalf("msg %d expected structured rejection, got err=%v res=%+v", tc.msgID, err, res)
 		}
-		out := decodeStructured[GetAttachmentOutput](t, res)
+		out := decodeAttachmentText(t, res)
 		if out.Status != "rejected" || out.Category != tc.wantCategory || out.FileName != tc.wantFileName || out.Reason == "" || out.SizeBytes == 0 || out.SizeHuman == "" || !strings.HasPrefix(out.Link, "https://t.me/") {
 			t.Fatalf("msg %d unexpected rejection output: %+v", tc.msgID, out)
 		}
@@ -344,7 +387,7 @@ func TestGetAttachmentImageTextPaginationAndRejections(t *testing.T) {
 	if err != nil || res.IsError {
 		t.Fatalf("fake.txt expected structured rejection: err=%v res=%+v", err, res)
 	}
-	outBin := decodeStructured[GetAttachmentOutput](t, res)
+	outBin := decodeAttachmentText(t, res)
 	if outBin.Status != "rejected" || outBin.Category != "binary" {
 		t.Fatalf("expected binary rejection for fake.txt, got %+v", outBin)
 	}
@@ -356,7 +399,7 @@ func TestGetAttachmentImageTextPaginationAndRejections(t *testing.T) {
 	if err != nil || res.IsError {
 		t.Fatalf("spoofed.png expected structured rejection: err=%v res=%+v", err, res)
 	}
-	outSpoof := decodeStructured[GetAttachmentOutput](t, res)
+	outSpoof := decodeAttachmentText(t, res)
 	if outSpoof.Status != "rejected" || outSpoof.Category != "binary" {
 		t.Fatalf("expected binary rejection for spoofed.png, got %+v", outSpoof)
 	}
@@ -369,7 +412,7 @@ func TestGetAttachmentImageTextPaginationAndRejections(t *testing.T) {
 	if err != nil || res.IsError {
 		t.Fatalf("oversized unknown-size photo expected structured rejection: err=%v res=%+v", err, res)
 	}
-	outTooLarge := decodeStructured[GetAttachmentOutput](t, res)
+	outTooLarge := decodeAttachmentText(t, res)
 	if outTooLarge.Status != "rejected" || outTooLarge.Category != "image" || !strings.Contains(outTooLarge.Reason, "exceeds maximum size limit") {
 		t.Fatalf("unexpected oversized photo rejection: %+v", outTooLarge)
 	}
@@ -419,7 +462,7 @@ func TestGetAttachmentImageTextPaginationAndRejections(t *testing.T) {
 	if err != nil || res.IsError {
 		t.Fatalf("private chat 200 image failed: err=%v res=%+v", err, res)
 	}
-	outPriv := decodeStructured[GetAttachmentOutput](t, res)
+	outPriv := decodeAttachmentText(t, res)
 	if outPriv.Link != "https://t.me/c/200/1" || outPriv.ChatTitle != "Text Only Group" {
 		t.Fatalf("unexpected private chat link/title: %+v", outPriv)
 	}

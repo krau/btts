@@ -12,7 +12,6 @@ import (
 	"github.com/gabriel-vasile/mimetype"
 	"github.com/gotd/td/tg"
 	"github.com/krau/mygotg/ext"
-	"github.com/krau/mygotg/functions"
 
 	"github.com/krau/btts/bot"
 	"github.com/krau/btts/engine"
@@ -80,11 +79,7 @@ func (mcpAttachmentLoader) Inspect(_ context.Context, chatID int64, messageID in
 		meta.MessageType = types.MessageTypePhoto
 		meta.MIMEType = "image/jpeg"
 		meta.Size = engine.MediaSize(m)
-		if name, err := functions.GetMediaFileName(m); err == nil && strings.TrimSpace(name) != "" {
-			meta.FileName = name
-		} else {
-			meta.FileName = fmt.Sprintf("photo_%d.jpg", photo.GetID())
-		}
+		meta.FileName = fmt.Sprintf("photo_%d.jpg", photo.GetID())
 		for _, sz := range photo.Sizes {
 			switch s := sz.(type) {
 			case *tg.PhotoSize:
