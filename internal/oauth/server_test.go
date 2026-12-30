@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -371,11 +372,20 @@ func TestOAuthHardeningScopesRateLimitPersistenceAndRFC(t *testing.T) {
 		t.Fatal("expected error for empty hostname in redirect_uri")
 	}
 
-	// 2. X-Forwarded-For uses rightmost valid IP; IPv6 rate limiting normalizes to /64; RetryAfter rounds up.
+	// 2. X-Forwarded-For uses rightmost valid IP only from trusted proxy peer;
+	// untrusted public peer cannot spoof CF-Connecting-IP or X-Forwarded-For.
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
 	req.Header.Set("X-Forwarded-For", "198.51.100.1, 203.0.113.9")
 	if got := ClientIP(req, true); got != "203.0.113.9" {
 		t.Fatalf("ClientIP rightmost XFF=%q, want 203.0.113.9", got)
+	}
+	untrustedReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	untrustedReq.RemoteAddr = "198.51.100.55:54321"
+	untrustedReq.Header.Set("CF-Connecting-IP", "203.0.113.88")
+	untrustedReq.Header.Set("X-Forwarded-For", "203.0.113.99")
+	if got := ClientIP(untrustedReq, true); got != "198.51.100.55" {
+		t.Fatalf("untrusted peer spoofed ClientIP: got %q, want 198.51.100.55", got)
 	}
 
 	lim := NewIPRateLimiter(2, 1.0/60.0)
@@ -488,5 +498,67 @@ func TestOAuthHardeningScopesRateLimitPersistenceAndRFC(t *testing.T) {
 	srv.mu.Unlock()
 	if clientsAfter != clientsBefore {
 		t.Fatalf("expected rollback on persist failure: before=%d after=%d", clientsBefore, clientsAfter)
+	}
+}
+
+func TestOAuthKeyedFingerprintEmptyRejectionAndAbsoluteSessionTTL(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	srv, err := New(Config{
+		PublicURL:             "https://btts.example.com",
+		AdminPassword:         "my-admin-pass",
+		SigningSecret:         "independent-signing-secret",
+		RefreshTokenTTL:       2 * time.Hour,
+		MaxSessionTTL:         5 * time.Hour,
+		RefreshRotationLeeway: 0,
+	})
+	if err != nil {
+		t.Fatalf("oauth.New: %v", err)
+	}
+	srv.now = func() time.Time { return now }
+
+	// Keyed fingerprint must NOT equal plain sha256(password)[:16].
+	rawSum := sha256.Sum256([]byte("my-admin-pass"))
+	if srv.adminPasswordFP == hex.EncodeToString(rawSum[:16]) {
+		t.Fatal("admin fingerprint must be keyed HMAC, not plain sha256")
+	}
+	// Empty fingerprint admin grant must be rejected.
+	if _, ok := srv.RevalidateAdminGrant(Grant{Subject: "admin", Master: true}); ok {
+		t.Fatal("empty fingerprint admin grant must be rejected")
+	}
+
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	clientID, tok := runOAuthFlow(t, ts, "my-admin-pass", "http://127.0.0.1:9998/cb", "https://btts.example.com/mcp")
+
+	// Advance +1h30m: refresh succeeds (within 5h absolute cap).
+	now = now.Add(90 * time.Minute)
+	r1, err := http.PostForm(ts.URL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {clientID},
+		"refresh_token": {tok.RefreshToken},
+	})
+	if err != nil || r1.StatusCode != http.StatusOK {
+		t.Fatalf("refresh at +1.5h failed: err=%v resp=%v", err, r1)
+	}
+	var tok2 tokenResponse
+	_ = json.NewDecoder(r1.Body).Decode(&tok2)
+	r1.Body.Close()
+
+	// Advance to +5h01m (past MaxSessionTTL): refresh must fail even though sliding TTL would still be valid.
+	now = now.Add(3*time.Hour + 31*time.Minute)
+	r2, err := http.PostForm(ts.URL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {clientID},
+		"refresh_token": {tok2.RefreshToken},
+	})
+	if err != nil {
+		t.Fatalf("refresh past cap: %v", err)
+	}
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 past MaxSessionTTL, got %d", r2.StatusCode)
 	}
 }

@@ -31,6 +31,7 @@ const (
 	DefaultRefreshRotationLeeway = 3 * time.Minute
 	defaultAccessTokenTTL        = time.Hour
 	defaultRefreshTokenTTL       = 30 * 24 * time.Hour
+	defaultMaxSessionTTL         = 90 * 24 * time.Hour
 	authCodeTTL                  = 2 * time.Minute
 	maxDynamicClients            = 512
 	maxPendingCodes              = 1024
@@ -120,6 +121,7 @@ type Config struct {
 
 	AccessTokenTTL        time.Duration
 	RefreshTokenTTL       time.Duration
+	MaxSessionTTL         time.Duration
 	RefreshRotationLeeway time.Duration
 	Audit                 *audit.Logger
 }
@@ -192,6 +194,7 @@ type Server struct {
 	signingKey            [32]byte
 	accessTokenTTL        time.Duration
 	refreshTokenTTL       time.Duration
+	maxSessionTTL         time.Duration
 	refreshRotationLeeway time.Duration
 	audit                 *audit.Logger
 	now                   func() time.Time
@@ -237,6 +240,13 @@ func New(cfg Config) (*Server, error) {
 	if refreshTTL <= 0 {
 		refreshTTL = defaultRefreshTokenTTL
 	}
+	maxSessionTTL := cfg.MaxSessionTTL
+	if maxSessionTTL <= 0 {
+		maxSessionTTL = max(defaultMaxSessionTTL, refreshTTL)
+	}
+	if maxSessionTTL < refreshTTL {
+		maxSessionTTL = refreshTTL
+	}
 	if cfg.RefreshRotationLeeway < 0 {
 		return nil, fmt.Errorf("invalid oauth refresh_rotation_leeway %v (must be >= 0)", cfg.RefreshRotationLeeway)
 	}
@@ -256,7 +266,7 @@ func New(cfg Config) (*Server, error) {
 	var adminFP string
 	if hasAdminPass {
 		passHash = sha256.Sum256([]byte(cfg.AdminPassword))
-		adminFP = hex.EncodeToString(passHash[:16])
+		adminFP = keyedFingerprint(signingKey[:], "admin", hex.EncodeToString(passHash[:]))
 	}
 
 	s := &Server{
@@ -273,6 +283,7 @@ func New(cfg Config) (*Server, error) {
 		signingKey:            signingKey,
 		accessTokenTTL:        accessTTL,
 		refreshTokenTTL:       refreshTTL,
+		maxSessionTTL:         maxSessionTTL,
 		refreshRotationLeeway: cfg.RefreshRotationLeeway,
 		audit:                 cfg.Audit,
 		now:                   time.Now,
@@ -330,16 +341,31 @@ func (s *Server) ClientIP(r *http.Request) string {
 	return ClientIP(r, s.trustProxyHeaders)
 }
 
+// Fingerprint returns a keyed HMAC-SHA256 fingerprint (16 bytes hex) derived with
+// the server's signing key so token payload fingerprints cannot be offline brute-forced.
+func (s *Server) Fingerprint(domain, material string) string {
+	return keyedFingerprint(s.signingKey[:], domain, material)
+}
+
+func keyedFingerprint(key []byte, domain, material string) string {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(domain))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(material))
+	sum := mac.Sum(nil)
+	return hex.EncodeToString(sum[:16])
+}
+
 // RevalidateAdminGrant checks an admin-originated OAuth grant against current admin password
-// and AdminAllowedChats settings.
+// and AdminAllowedChats settings. Grants with an empty or mismatched fingerprint are rejected.
 func (s *Server) RevalidateAdminGrant(g Grant) (Grant, bool) {
 	if g.Subject != "admin" {
 		return g, true
 	}
-	if !s.hasAdminPassword {
+	if !s.hasAdminPassword || g.TokenFingerprint == "" {
 		return Grant{}, false
 	}
-	if g.TokenFingerprint != "" && subtle.ConstantTimeCompare([]byte(g.TokenFingerprint), []byte(s.adminPasswordFP)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(g.TokenFingerprint), []byte(s.adminPasswordFP)) != 1 {
 		return Grant{}, false
 	}
 	if len(s.adminAllowedChats) > 0 {
@@ -417,12 +443,16 @@ func (s *Server) issuerForRequest(r *http.Request) string {
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	if s.trustProxyHeaders {
+	trustedPeer := s.trustProxyHeaders && isTrustedProxyPeer(r.RemoteAddr)
+	if trustedPeer {
 		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
-			first, _, _ := strings.Cut(proto, ",")
-			first = strings.ToLower(strings.TrimSpace(first))
-			if first == "https" || first == "http" {
-				scheme = first
+			parts := strings.Split(proto, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				p := strings.ToLower(strings.TrimSpace(parts[i]))
+				if p == "https" || p == "http" {
+					scheme = p
+					break
+				}
 			}
 		} else if strings.Contains(r.Header.Get("CF-Visitor"), `"https"`) {
 			scheme = "https"
@@ -430,11 +460,14 @@ func (s *Server) issuerForRequest(r *http.Request) string {
 	}
 
 	host := ""
-	if s.trustProxyHeaders {
+	if trustedPeer {
 		if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
-			first, _, _ := strings.Cut(xfh, ",")
-			if clean, ok := sanitizeHostHeader(first); ok {
-				host = clean
+			parts := strings.Split(xfh, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if clean, ok := sanitizeHostHeader(parts[i]); ok {
+					host = clean
+					break
+				}
 			}
 		}
 	}
@@ -501,6 +534,9 @@ type authServerMetadata struct {
 
 func (s *Server) handleProtectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
 	setCORSHeaders(w, "GET, OPTIONS")
+	if s.publicURL == "" {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -521,6 +557,9 @@ func (s *Server) handleProtectedResourceMetadata(w http.ResponseWriter, r *http.
 
 func (s *Server) handleAuthServerMetadata(w http.ResponseWriter, r *http.Request) {
 	setCORSHeaders(w, "GET, OPTIONS")
+	if s.publicURL == "" {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -1182,6 +1221,11 @@ func (s *Server) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, cli
 	}
 
 	now := s.now()
+	maxExp := now.Add(s.maxSessionTTL)
+	refreshExp := now.Add(s.refreshTokenTTL)
+	if refreshExp.After(maxExp) {
+		refreshExp = maxExp
+	}
 	s.mu.Lock()
 	s.pruneExpiredFamiliesLocked(now)
 	var evictedFamily *refreshFamily
@@ -1189,14 +1233,16 @@ func (s *Server) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, cli
 		evictedFamily = s.evictOldestFamilyLocked()
 	}
 	s.refreshFamilies[familyID] = &refreshFamily{
-		FamilyID:   familyID,
-		ClientID:   client.ClientID,
-		Public:     !client.HasSecret,
-		Scope:      rec.Scope,
-		Resource:   resource,
-		Grant:      cloneGrant(rec.Grant),
-		Generation: 1,
-		ExpiresAt:  now.Add(s.refreshTokenTTL),
+		FamilyID:     familyID,
+		ClientID:     client.ClientID,
+		Public:       !client.HasSecret,
+		Scope:        rec.Scope,
+		Resource:     resource,
+		Grant:        cloneGrant(rec.Grant),
+		Generation:   1,
+		CreatedAt:    now,
+		ExpiresAt:    refreshExp,
+		MaxExpiresAt: maxExp,
 	}
 	prevAuth, prevUsed := client.Authorized, client.LastUsedAt
 	client.Authorized = true
@@ -1215,7 +1261,7 @@ func (s *Server) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, cli
 	}
 	s.mu.Unlock()
 
-	resp, err := s.issueTokenPair(client.ClientID, !client.HasSecret, rec.Grant, rec.Scope, resource, familyID, 1)
+	resp, err := s.issueTokenPair(client.ClientID, !client.HasSecret, rec.Grant, rec.Scope, resource, familyID, 1, refreshExp)
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to issue tokens")
 		return
@@ -1319,8 +1365,9 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 		prevLastUsed = client.LastUsedAt
 	}
 
+	var refreshExp time.Time
 	if hasFamily {
-		if rf.Revoked || rf.ClientID != creds.ClientID || now.After(rf.ExpiresAt) {
+		if rf.Revoked || rf.ClientID != creds.ClientID || now.After(rf.ExpiresAt) || (!rf.MaxExpiresAt.IsZero() && now.After(rf.MaxExpiresAt)) {
 			s.mu.Unlock()
 			s.logAudit(r, "oauth_refresh", creds.ClientID, false, "refresh_token family revoked or expired")
 			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token revoked or expired")
@@ -1333,6 +1380,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 				!now.After(rf.RotatedAt.Add(s.refreshRotationLeeway))
 			if inGraceWindow {
 				nextGen = rf.Generation
+				refreshExp = rf.ExpiresAt
 				graceReplay = true
 			} else {
 				rf.Revoked = true
@@ -1349,11 +1397,16 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 		} else {
 			prevFamily = *rf
 			prevFamily.Grant = cloneGrant(rf.Grant)
+			nextExp := now.Add(s.refreshTokenTTL)
+			if !rf.MaxExpiresAt.IsZero() && nextExp.After(rf.MaxExpiresAt) {
+				nextExp = rf.MaxExpiresAt
+			}
 			rf.Generation++
 			rf.RotatedAt = now
-			rf.ExpiresAt = now.Add(s.refreshTokenTTL)
+			rf.ExpiresAt = nextExp
 			rf.Grant = cloneGrant(grant)
 			nextGen = rf.Generation
+			refreshExp = nextExp
 		}
 	} else {
 		if s.stateFile != "" || ok {
@@ -1363,20 +1416,28 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		nextGen = payload.Gen + 1
+		// Cap adopted ephemeral family at the incoming token's expiration so restart adoption cannot extend TTL infinitely.
+		maxExp := time.Unix(payload.Expires, 0)
+		refreshExp = now.Add(s.refreshTokenTTL)
+		if refreshExp.After(maxExp) {
+			refreshExp = maxExp
+		}
 		s.pruneExpiredFamiliesLocked(now)
 		if len(s.refreshFamilies) >= maxRefreshFamilies {
 			evictedFamily = s.evictOldestFamilyLocked()
 		}
 		s.refreshFamilies[familyID] = &refreshFamily{
-			FamilyID:   familyID,
-			ClientID:   payload.ClientID,
-			Public:     payload.Public,
-			Scope:      payload.Scope,
-			Resource:   payload.Resource,
-			Grant:      cloneGrant(grant),
-			Generation: nextGen,
-			RotatedAt:  now,
-			ExpiresAt:  now.Add(s.refreshTokenTTL),
+			FamilyID:     familyID,
+			ClientID:     payload.ClientID,
+			Public:       payload.Public,
+			Scope:        payload.Scope,
+			Resource:     payload.Resource,
+			Grant:        cloneGrant(grant),
+			Generation:   nextGen,
+			CreatedAt:    now,
+			RotatedAt:    now,
+			ExpiresAt:    refreshExp,
+			MaxExpiresAt: maxExp,
 		}
 	}
 
@@ -1404,7 +1465,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 	}
 	s.mu.Unlock()
 
-	resp, err := s.issueTokenPair(payload.ClientID, payload.Public, grant, payload.Scope, payload.Resource, familyID, nextGen)
+	resp, err := s.issueTokenPair(payload.ClientID, payload.Public, grant, payload.Scope, payload.Resource, familyID, nextGen, refreshExp)
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to issue tokens")
 		return
@@ -1432,11 +1493,14 @@ func (s *Server) evictOldestFamilyLocked() *refreshFamily {
 	return evicted
 }
 
-func (s *Server) issueTokenPair(clientID string, isPublic bool, grant Grant, scope, resource, familyID string, gen int) (*tokenResponse, error) {
+func (s *Server) issueTokenPair(clientID string, isPublic bool, grant Grant, scope, resource, familyID string, gen int, refreshExp time.Time) (*tokenResponse, error) {
 	now := s.now()
 	subject := grant.Subject
 	if subject == "" {
 		subject = "owner"
+	}
+	if refreshExp.IsZero() {
+		refreshExp = now.Add(s.refreshTokenTTL)
 	}
 	at, err := s.signToken(tokenPayload{
 		Type:             "at",
@@ -1471,7 +1535,7 @@ func (s *Server) issueTokenPair(clientID string, isPublic bool, grant Grant, sco
 		FamilyID:         familyID,
 		Gen:              gen,
 		IssuedAt:         now.Unix(),
-		Expires:          now.Add(s.refreshTokenTTL).Unix(),
+		Expires:          refreshExp.Unix(),
 	})
 	if err != nil {
 		return nil, err

@@ -16,16 +16,18 @@ import (
 const maxStateFileBytes = 16 << 20
 
 type refreshFamily struct {
-	FamilyID   string    `json:"family_id"`
-	ClientID   string    `json:"client_id"`
-	Public     bool      `json:"public,omitempty"`
-	Scope      string    `json:"scope,omitempty"`
-	Resource   string    `json:"resource,omitempty"`
-	Grant      Grant     `json:"grant"`
-	Generation int       `json:"generation"`
-	RotatedAt  time.Time `json:"rotated_at,omitzero"`
-	Revoked    bool      `json:"revoked,omitempty"`
-	ExpiresAt  time.Time `json:"expires_at"`
+	FamilyID     string    `json:"family_id"`
+	ClientID     string    `json:"client_id"`
+	Public       bool      `json:"public,omitempty"`
+	Scope        string    `json:"scope,omitempty"`
+	Resource     string    `json:"resource,omitempty"`
+	Grant        Grant     `json:"grant"`
+	Generation   int       `json:"generation"`
+	CreatedAt    time.Time `json:"created_at,omitzero"`
+	RotatedAt    time.Time `json:"rotated_at,omitzero"`
+	Revoked      bool      `json:"revoked,omitempty"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	MaxExpiresAt time.Time `json:"max_expires_at,omitzero"`
 }
 
 type persistedClient struct {
@@ -145,6 +147,13 @@ func (s *Server) loadState() error {
 			continue
 		}
 		cp := rf
+		if cp.MaxExpiresAt.IsZero() {
+			// Legacy state entries without MaxExpiresAt are capped at their existing ExpiresAt.
+			cp.MaxExpiresAt = cp.ExpiresAt
+		}
+		if now.After(cp.MaxExpiresAt) {
+			continue
+		}
 		cp.Grant = cloneGrant(rf.Grant)
 		s.refreshFamilies[rf.FamilyID] = &cp
 	}
@@ -237,7 +246,7 @@ func (s *Server) saveStateLocked() error {
 
 func (s *Server) pruneExpiredFamiliesLocked(now time.Time) {
 	for fid, rf := range s.refreshFamilies {
-		if now.After(rf.ExpiresAt) {
+		if now.After(rf.ExpiresAt) || (!rf.MaxExpiresAt.IsZero() && now.After(rf.MaxExpiresAt)) {
 			delete(s.refreshFamilies, fid)
 		}
 	}

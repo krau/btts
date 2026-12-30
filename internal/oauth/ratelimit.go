@@ -166,14 +166,33 @@ func rateLimitKey(raw string) string {
 	return addr.String()
 }
 
+// isTrustedProxyPeer reports whether remoteAddr belongs to a local/private reverse proxy
+// (loopback, RFC1918/ULA private, or link-local), preventing direct internet callers from
+// spoofing CF-Connecting-IP or X-Forwarded-* headers even when trustProxy is enabled.
+func isTrustedProxyPeer(remoteAddr string) bool {
+	s := strings.TrimSpace(remoteAddr)
+	if s == "" {
+		return false
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
+}
+
 // ClientIP extracts the caller IP address from r. Proxy headers (CF-Connecting-IP, X-Forwarded-For)
-// are only consulted when trustProxy is true. For X-Forwarded-For, the rightmost valid IP
-// (appended by the trusted edge proxy) is preferred over client-supplied leftmost values.
+// are consulted only when trustProxy is true AND the TCP peer is a local/private reverse proxy.
+// For X-Forwarded-For, the rightmost valid IP (appended by the trusted edge proxy) is preferred.
 func ClientIP(r *http.Request, trustProxy bool) string {
 	if r == nil {
 		return ""
 	}
-	if trustProxy {
+	if trustProxy && isTrustedProxyPeer(r.RemoteAddr) {
 		if ip := parseHeaderIP(r.Header.Get("CF-Connecting-IP")); ip != "" {
 			return ip
 		}
