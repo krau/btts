@@ -7,9 +7,9 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/charmbracelet/log"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/krau/btts/config"
@@ -29,6 +29,7 @@ type Runtime struct {
 }
 
 // Close releases resources held by the MCP runtime (such as an open audit log file).
+// Callers must stop and drain any HTTP server using this Runtime before calling Close.
 func (r *Runtime) Close() error {
 	if r == nil || r.closeAudit == nil {
 		return nil
@@ -101,10 +102,7 @@ func BuildRuntime(cfg config.AppConfig, searcher engine.Searcher, store Store, v
 	}
 
 	var oauthSrv *oauth.Server
-	useOAuth := cfg.MCP.OAuth.Enable ||
-		strings.TrimSpace(cfg.MCP.OAuth.StaticClientID) != "" ||
-		strings.TrimSpace(cfg.MCP.OAuth.AdminPassword) != ""
-	if useOAuth {
+	if cfg.MCP.OAuth.Enable {
 		adminPass := cfg.MCP.OAuth.AdminPassword
 		if adminPass == "" {
 			adminPass = cfg.MCP.AuthToken
@@ -181,11 +179,40 @@ func BuildRuntime(cfg config.AppConfig, searcher engine.Searcher, store Store, v
 	}, nil
 }
 
-// ServeStandalone runs the MCP runtime on its own net/http.Server and shuts down cleanly when ctx is canceled.
-func (r *Runtime) ServeStandalone(ctx context.Context, addr string) error {
+// HTTPServer wraps a running net/http.Server with deterministic drain-before-close lifecycle.
+type HTTPServer struct {
+	srv        *http.Server
+	cancelBase context.CancelFunc
+	done       chan struct{}
+	errCh      chan error
+	once       sync.Once
+	shutErr    error
+}
+
+// Err returns a channel that receives a non-nil error if Serve exits unexpectedly.
+func (s *HTTPServer) Err() <-chan error {
+	return s.errCh
+}
+
+// Shutdown cancels long-lived stream contexts (such as SSE), drains in-flight requests,
+// and waits for Serve to exit before returning.
+func (s *HTTPServer) Shutdown(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.once.Do(func() {
+		s.cancelBase()
+		s.shutErr = s.srv.Shutdown(ctx)
+		<-s.done
+	})
+	return s.shutErr
+}
+
+// ServeStandalone runs the MCP runtime on its own net/http.Server and returns an awaitable handle.
+func (r *Runtime) ServeStandalone(addr string) (*HTTPServer, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		return fmt.Errorf("listen mcp server on %s: %w", addr, err)
+		return nil, fmt.Errorf("listen mcp server on %s: %w", addr, err)
 	}
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	httpSrv := &http.Server{
@@ -198,18 +225,18 @@ func (r *Runtime) ServeStandalone(ctx context.Context, addr string) error {
 		},
 	}
 
+	h := &HTTPServer{
+		srv:        httpSrv,
+		cancelBase: cancelBase,
+		done:       make(chan struct{}),
+		errCh:      make(chan error, 1),
+	}
 	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutdownCtx)
-		cancelBase()
-	}()
-
-	go func() {
+		defer close(h.done)
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.FromContext(ctx).Errorf("MCP HTTP server exited with error: %v", err)
+			h.errCh <- err
 		}
+		close(h.errCh)
 	}()
-	return nil
+	return h, nil
 }

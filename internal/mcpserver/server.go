@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -34,6 +35,7 @@ const (
 	maxQueryRunes        = 1000
 	maxSearchPayloadSize = 12000
 	maxGetDocIDs         = 10
+	maxRawMessageIDs     = 64
 	maxDocMessageRunes   = 8000
 	maxDocExtraRunes     = 4000
 	maxGetDocsPayload    = 48000
@@ -690,48 +692,7 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 		resolver := newNameResolver(deps.Store)
 		chatTitle := truncateRunes(resolver.chatTitle(ctx, in.ChatID), 120)
 
-		details := make([]DocumentDetail, 0, len(selected))
-		totalRunes := 0
-		truncated := false
-		for _, doc := range selected {
-			msg, c1 := truncateRunesFlag(doc.Message, maxDocMessageRunes)
-			ocred, c2 := truncateRunesFlag(doc.Ocred, maxDocExtraRunes)
-			extracted, c3 := truncateRunesFlag(doc.Extracted, maxDocExtraRunes)
-			aiGen, c4 := truncateRunesFlag(doc.AIGenerated, maxDocExtraRunes)
-			docClipped := c1 || c2 || c3 || c4
-			if docClipped {
-				truncated = true
-			}
-			_, isTarget := targetSet[int(doc.ID)]
-			detail := DocumentDetail{
-				MessageID:   doc.ID,
-				ChatID:      doc.ChatID,
-				ChatTitle:   chatTitle,
-				SenderID:    doc.UserID,
-				SenderName:  truncateRunes(resolver.userName(ctx, doc.UserID), 120),
-				Type:        messageTypeString(doc.Type),
-				Timestamp:   formatTimestamp(doc.Timestamp),
-				IsTarget:    isTarget,
-				Message:     msg,
-				Ocred:       ocred,
-				Extracted:   extracted,
-				AIGenerated: aiGen,
-				Tags:        clampStringSlice(doc.Tags, maxDetailTags),
-				Link:        types.SearchHit{MessageDocument: *doc}.MessageLink(),
-				Truncated:   docClipped,
-			}
-			docRunes := len([]rune(detail.Message)) + len([]rune(detail.Ocred)) + len([]rune(detail.Extracted)) + len([]rune(detail.AIGenerated)) + 128
-			if len(details) > 0 && !isTarget && totalRunes+docRunes > maxGetDocsPayload {
-				truncated = true
-				continue
-			}
-			if len(details) > 0 && totalRunes+docRunes > maxGetDocsPayload {
-				truncated = true
-				break
-			}
-			details = append(details, detail)
-			totalRunes += docRunes
-		}
+		details, truncated := buildBoundedDocumentDetails(ctx, selected, targetIDs, targetSet, chatTitle, resolver)
 
 		out := GetDocumentsOutput{
 			ChatID:        in.ChatID,
@@ -902,20 +863,24 @@ func validateTargetMessageIDs(ids []int) ([]int, error) {
 	if len(ids) == 0 {
 		return nil, errors.New("message_ids must contain at least 1 message ID")
 	}
-	seen := make(map[int]struct{}, len(ids))
-	out := make([]int, 0, len(ids))
+	if len(ids) > maxRawMessageIDs {
+		return nil, fmt.Errorf("message_ids contains too many entries (max %d)", maxRawMessageIDs)
+	}
+	capHint := min(len(ids), maxGetDocIDs)
+	seen := make(map[int]struct{}, capHint)
+	out := make([]int, 0, capHint)
 	for _, id := range ids {
-		if id <= 0 {
-			return nil, fmt.Errorf("invalid message_id %d (must be positive)", id)
+		if id <= 0 || id > math.MaxInt32 {
+			return nil, fmt.Errorf("invalid message_id %d (must be between 1 and %d)", id, math.MaxInt32)
 		}
 		if _, ok := seen[id]; ok {
 			continue
 		}
+		if len(out) >= maxGetDocIDs {
+			return nil, fmt.Errorf("message_ids may contain at most %d unique IDs", maxGetDocIDs)
+		}
 		seen[id] = struct{}{}
 		out = append(out, id)
-	}
-	if len(out) > maxGetDocIDs {
-		return nil, fmt.Errorf("message_ids may contain at most %d unique IDs", maxGetDocIDs)
 	}
 	sort.Ints(out)
 	return out, nil
@@ -953,10 +918,22 @@ func buildContextProbeIDs(targetIDs []int, before, after int) []int {
 
 	seen := make(map[int]struct{}, len(targetIDs)*(1+beforeSpan+afterSpan))
 	for _, mid := range targetIDs {
-		start := max(1, mid-beforeSpan)
-		end := mid + afterSpan
-		for id := start; id <= end; id++ {
+		start := 1
+		if mid > beforeSpan+1 {
+			start = mid - beforeSpan
+		}
+		end := math.MaxInt32
+		if mid <= math.MaxInt32-afterSpan {
+			end = mid + afterSpan
+		}
+		if start > end {
+			continue
+		}
+		for id := start; ; id++ {
 			seen[id] = struct{}{}
+			if id == end {
+				break
+			}
 		}
 	}
 	ids := make([]int, 0, len(seen))
@@ -965,6 +942,119 @@ func buildContextProbeIDs(targetIDs []int, before, after int) []int {
 	}
 	sort.Ints(ids)
 	return ids
+}
+
+// buildBoundedDocumentDetails reserves payload budget for requested target documents first
+// (so preceding context messages can never evict a requested target), then fills remaining
+// budget with surrounding context ordered by proximity to the nearest target, and returns
+// the result sorted chronologically by msg_id.
+func buildBoundedDocumentDetails(
+	ctx context.Context,
+	selected []*types.MessageDocument,
+	targetIDs []int,
+	targetSet map[int]struct{},
+	chatTitle string,
+	resolver *nameResolver,
+) ([]DocumentDetail, bool) {
+	makeDetail := func(doc *types.MessageDocument, isTarget bool, msgLimit, extraLimit int) (DocumentDetail, int, bool) {
+		msg, c1 := truncateRunesFlag(doc.Message, msgLimit)
+		ocred, c2 := truncateRunesFlag(doc.Ocred, extraLimit)
+		extracted, c3 := truncateRunesFlag(doc.Extracted, extraLimit)
+		aiGen, c4 := truncateRunesFlag(doc.AIGenerated, extraLimit)
+		clipped := c1 || c2 || c3 || c4
+		d := DocumentDetail{
+			MessageID:   doc.ID,
+			ChatID:      doc.ChatID,
+			ChatTitle:   chatTitle,
+			SenderID:    doc.UserID,
+			SenderName:  truncateRunes(resolver.userName(ctx, doc.UserID), 120),
+			Type:        messageTypeString(doc.Type),
+			Timestamp:   formatTimestamp(doc.Timestamp),
+			IsTarget:    isTarget,
+			Message:     msg,
+			Ocred:       ocred,
+			Extracted:   extracted,
+			AIGenerated: aiGen,
+			Tags:        clampStringSlice(doc.Tags, maxDetailTags),
+			Link:        types.SearchHit{MessageDocument: *doc}.MessageLink(),
+			Truncated:   clipped,
+		}
+		cost := len([]rune(d.Message)) + len([]rune(d.Ocred)) + len([]rune(d.Extracted)) + len([]rune(d.AIGenerated)) + 128
+		return d, cost, clipped
+	}
+
+	var targetDocs, contextDocs []*types.MessageDocument
+	for _, doc := range selected {
+		if _, ok := targetSet[int(doc.ID)]; ok {
+			targetDocs = append(targetDocs, doc)
+		} else {
+			contextDocs = append(contextDocs, doc)
+		}
+	}
+
+	// Pass 1: allocate budget to every target document first.
+	// If multiple huge targets would exceed the total payload cap, tighten per-target
+	// field budgets proportionally so no requested target is silently dropped.
+	perTargetBudget := maxGetDocsPayload
+	if len(targetDocs) > 0 {
+		perTargetBudget = max(1024, maxGetDocsPayload/len(targetDocs))
+	}
+	details := make([]DocumentDetail, 0, len(selected))
+	totalRunes := 0
+	truncated := false
+	for _, doc := range targetDocs {
+		d, cost, clipped := makeDetail(doc, true, maxDocMessageRunes, maxDocExtraRunes)
+		if totalRunes+cost > maxGetDocsPayload {
+			msgCap := min(maxDocMessageRunes, max(512, perTargetBudget/2))
+			extraCap := min(maxDocExtraRunes, max(256, perTargetBudget/6))
+			d, cost, clipped = makeDetail(doc, true, msgCap, extraCap)
+			clipped = true
+		}
+		if clipped {
+			truncated = true
+		}
+		details = append(details, d)
+		totalRunes += cost
+	}
+
+	// Pass 2: fill remaining budget with context documents closest to any target ID.
+	nearestDist := func(id int64) int64 {
+		best := int64(math.MaxInt64)
+		for _, tid := range targetIDs {
+			diff := id - int64(tid)
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff < best {
+				best = diff
+			}
+		}
+		return best
+	}
+	sort.SliceStable(contextDocs, func(i, j int) bool {
+		di, dj := nearestDist(contextDocs[i].ID), nearestDist(contextDocs[j].ID)
+		if di != dj {
+			return di < dj
+		}
+		return contextDocs[i].ID < contextDocs[j].ID
+	})
+	for _, doc := range contextDocs {
+		d, cost, clipped := makeDetail(doc, false, maxDocMessageRunes, maxDocExtraRunes)
+		if totalRunes+cost > maxGetDocsPayload {
+			truncated = true
+			continue
+		}
+		if clipped {
+			truncated = true
+		}
+		details = append(details, d)
+		totalRunes += cost
+	}
+
+	sort.Slice(details, func(i, j int) bool {
+		return details[i].MessageID < details[j].MessageID
+	})
+	return details, truncated
 }
 
 func selectDocumentsWithContext(rawDocs []*types.MessageDocument, targetIDs []int, before, after int) ([]*types.MessageDocument, map[int]struct{}, []int) {

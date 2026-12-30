@@ -8,9 +8,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -758,6 +760,326 @@ func TestBuildRuntimeFailClosedValidation(t *testing.T) {
 	if _, err := BuildRuntime(cfg, nil, newFakeStore(), "test"); err == nil {
 		t.Fatal("expected error for non-master static token with empty chat_ids")
 	}
+
+	// Whitespace in bearer tokens must be rejected at startup.
+	cfg.MCP.Tokens = []config.MCPTokenConfig{{Name: "ws", Token: "bad token", ChatIDs: []int64{100}}}
+	if _, err := BuildRuntime(cfg, nil, newFakeStore(), "test"); err == nil {
+		t.Fatal("expected error for token containing whitespace")
+	}
+
+	// mcp.oauth.enable=false must NOT enable OAuth even when admin_password is set.
+	cfg.MCP.Tokens = nil
+	cfg.MCP.AuthToken = "valid-master"
+	cfg.MCP.OAuth.Enable = false
+	cfg.MCP.OAuth.AdminPassword = "leftover-password"
+	rt, err := BuildRuntime(cfg, nil, newFakeStore(), "test")
+	if err != nil {
+		t.Fatalf("BuildRuntime: %v", err)
+	}
+	defer rt.Close()
+	if rt.OAuth != nil {
+		t.Fatal("expected OAuth to stay disabled when mcp.oauth.enable=false")
+	}
+}
+
+func TestGetDocumentsOverflowGuardAndTargetBudgetPriority(t *testing.T) {
+	// 1. Overflow guard: message IDs near math.MaxInt must be rejected immediately.
+	if _, err := validateTargetMessageIDs([]int{math.MaxInt}); err == nil {
+		t.Fatal("expected error for math.MaxInt message_id")
+	}
+	if _, err := validateTargetMessageIDs(make([]int, 100)); err == nil {
+		t.Fatal("expected error for oversized raw message_ids array")
+	}
+	// Edge valid ID math.MaxInt32 must terminate cleanly without overflowing.
+	probe := buildContextProbeIDs([]int{math.MaxInt32}, 2, 2)
+	if len(probe) == 0 || probe[len(probe)-1] != math.MaxInt32 {
+		t.Fatalf("unexpected probe near MaxInt32: %v", probe)
+	}
+
+	// 2. Target budget priority: huge preceding context messages must NOT evict the requested target.
+	searcher, store := newTestFixtures()
+	huge := strings.Repeat("X", 15000)
+	searcher.docsByChat[100] = map[int]*types.MessageDocument{
+		95:  {ID: 95, ChatID: 100, UserID: 10, Message: huge, Ocred: huge, Extracted: huge, Timestamp: 1700000095},
+		96:  {ID: 96, ChatID: 100, UserID: 10, Message: huge, Ocred: huge, Extracted: huge, Timestamp: 1700000096},
+		97:  {ID: 97, ChatID: 100, UserID: 10, Message: huge, Ocred: huge, Extracted: huge, Timestamp: 1700000097},
+		100: {ID: 100, ChatID: 100, UserID: 10, Message: "requested-target-body", Timestamp: 1700000100},
+	}
+	srv := New(Dependencies{Searcher: searcher, Store: store})
+	ctx := WithPrincipal(context.Background(), Principal{ClientID: "m", Master: true})
+	ct, st := mcp.NewInMemoryTransports()
+	ss, _ := srv.Connect(ctx, st, nil)
+	defer ss.Close()
+	c := mcp.NewClient(&mcp.Implementation{Name: "t", Version: "1"}, nil)
+	sess, _ := c.Connect(ctx, ct, nil)
+	defer sess.Close()
+
+	res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "get_documents",
+		Arguments: map[string]any{
+			"chat_id":        100,
+			"message_ids":    []int{100},
+			"context_before": 3,
+			"context_after":  0,
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("get_documents failed: err=%v res=%+v", err, res)
+	}
+	out := decodeStructured[GetDocumentsOutput](t, res)
+	foundTarget := false
+	for _, d := range out.Documents {
+		if d.MessageID == 100 && d.IsTarget && d.Message == "requested-target-body" {
+			foundTarget = true
+		}
+	}
+	if !foundTarget {
+		t.Fatalf("requested target 100 was dropped by huge preceding context: %+v", out)
+	}
+}
+
+func TestRateLimiterBlocksEvenValidTokenAndEmptySubKeyRejected(t *testing.T) {
+	searcher, store := newTestFixtures()
+	store.putAPIKey(9, "empty-scope", "empty-scope-key", nil)
+
+	auth, err := NewAuthenticator(AuthConfig{
+		MCPMasterToken: "real-master-token",
+		AllowAPIKey:    true,
+		Store:          store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(Dependencies{Searcher: searcher, Store: store})
+	ts := httptest.NewServer(NewHTTPHandler(srv, HTTPOptions{
+		Authenticator:              auth,
+		Stateless:                  true,
+		DisableLocalhostProtection: true,
+	}))
+	defer ts.Close()
+
+	// Empty-scope DB sub-API key must be rejected at HTTP auth layer (401).
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer empty-scope-key")
+	resp, _ := http.DefaultClient.Do(req)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("empty-scope sub-key status=%d, want 401", resp.StatusCode)
+	}
+
+	// Exhaust the 20-burst auth-failure limiter with bad guesses.
+	for range 20 {
+		badReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{}`))
+		badReq.Header.Set("Authorization", "Bearer wrong-guess")
+		r, _ := http.DefaultClient.Do(badReq)
+		r.Body.Close()
+	}
+
+	// Now even the VALID master token from the same IP must be blocked with 429 before verification.
+	goodReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{}`))
+	goodReq.Header.Set("Authorization", "Bearer real-master-token")
+	goodResp, _ := http.DefaultClient.Do(goodReq)
+	goodResp.Body.Close()
+	if goodResp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for throttled IP even with valid token, got %d", goodResp.StatusCode)
+	}
+}
+
+func TestStaticTokenOAuthRevocationAndMasterBlockedOnScopedConsent(t *testing.T) {
+	searcher, store := newTestFixtures()
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "oauth_state.json")
+	const pubURL = "https://btts.example.com"
+
+	// Boot 1: static token "team-x" allowed on [100, 200]; master token also configured.
+	auth1, err := NewAuthenticator(AuthConfig{
+		MCPMasterToken: "master-secret-key",
+		StaticTokens: []config.MCPTokenConfig{
+			{Name: "team-x", Token: "team-x-secret", ChatIDs: []int64{100, 200}},
+		},
+		Store: store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oauth1, err := oauth.New(oauth.Config{
+		PublicURL:            pubURL,
+		AdminPassword:        "admin-pw",
+		AdminAllowedChats:    []int64{100},
+		SigningSecret:        "shared-signing-secret",
+		StateFile:            statePath,
+		CredentialVerifier:   auth1.VerifySecretForOAuth,
+		RefreshGrantResolver: auth1.ResolveOAuthRefreshGrant,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth1.SetOAuth(oauth1)
+
+	// Master bearer token must NOT be accepted by VerifySecretForOAuth (prevents bypassing AdminAllowedChats).
+	if _, ok := auth1.VerifySecretForOAuth(context.Background(), "master-secret-key"); ok {
+		t.Fatal("VerifySecretForOAuth must not accept master credentials")
+	}
+
+	ts1 := httptest.NewServer(NewHTTPHandler(New(Dependencies{Searcher: searcher, Store: store}), HTTPOptions{
+		Authenticator:              auth1,
+		OAuth:                      oauth1,
+		Stateless:                  true,
+		DisableLocalhostProtection: true,
+	}))
+	accessTok := performOAuthPKCELoginWithResource(t, ts1.URL, "team-x-secret", pubURL+"/mcp")
+	ts1.Close()
+
+	// Boot 2: static token "team-x" narrowed to [100] only -> existing access token immediately narrowed!
+	auth2, err := NewAuthenticator(AuthConfig{
+		StaticTokens: []config.MCPTokenConfig{
+			{Name: "team-x", Token: "team-x-secret", ChatIDs: []int64{100}},
+		},
+		Store: store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oauth2, err := oauth.New(oauth.Config{
+		PublicURL:            pubURL,
+		AdminPassword:        "admin-pw",
+		SigningSecret:        "shared-signing-secret",
+		StateFile:            statePath,
+		CredentialVerifier:   auth2.VerifySecretForOAuth,
+		RefreshGrantResolver: auth2.ResolveOAuthRefreshGrant,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth2.SetOAuth(oauth2)
+
+	req := httptest.NewRequest(http.MethodPost, pubURL+"/mcp", nil)
+	p, _, ok := auth2.AuthenticateRequest(req, accessTok)
+	if !ok || !slices.Equal(p.Scope.AllowedChatIDs, []int64{100}) {
+		t.Fatalf("expected narrowed static OAuth grant [100], got ok=%v scope=%v", ok, p.Scope.AllowedChatIDs)
+	}
+
+	// Boot 3: static token "team-x" removed (or rotated) -> existing access token immediately rejected!
+	auth3, err := NewAuthenticator(AuthConfig{
+		StaticTokens: []config.MCPTokenConfig{
+			{Name: "team-x", Token: "rotated-new-secret", ChatIDs: []int64{100}},
+		},
+		Store: store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oauth3, err := oauth.New(oauth.Config{
+		PublicURL:            pubURL,
+		AdminPassword:        "admin-pw",
+		SigningSecret:        "shared-signing-secret",
+		StateFile:            statePath,
+		CredentialVerifier:   auth3.VerifySecretForOAuth,
+		RefreshGrantResolver: auth3.ResolveOAuthRefreshGrant,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth3.SetOAuth(oauth3)
+
+	if _, _, ok := auth3.AuthenticateRequest(req, accessTok); ok {
+		t.Fatal("expected rotated/revoked static OAuth token to be rejected immediately")
+	}
+}
+
+func performOAuthPKCELoginWithResource(t *testing.T, baseURL, secret, resource string) string {
+	t.Helper()
+	hc := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	redirectURI := "http://127.0.0.1:4567/cb"
+	regBody, _ := json.Marshal(map[string]any{
+		"client_name":                "E2E MCP Client",
+		"redirect_uris":              []string{redirectURI},
+		"token_endpoint_auth_method": "none",
+	})
+	resp, err := hc.Post(baseURL+"/oauth/register", "application/json", bytes.NewReader(regBody))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register failed: err=%v resp=%v", err, resp)
+	}
+	var reg struct {
+		ClientID string `json:"client_id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&reg)
+	resp.Body.Close()
+
+	verifier := "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	q := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {reg.ClientID},
+		"redirect_uri":          {redirectURI},
+		"state":                 {"st1"},
+		"resource":              {resource},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}
+	getResp, err := hc.Get(baseURL + "/oauth/authorize?" + q.Encode())
+	if err != nil || getResp.StatusCode != http.StatusOK {
+		t.Fatalf("authorize GET failed: err=%v resp=%v", err, getResp)
+	}
+	getResp.Body.Close()
+	var csrf *http.Cookie
+	for _, c := range getResp.Cookies() {
+		if c.Name == "btts_mcp_oauth_csrf" {
+			csrf = c
+		}
+	}
+	if csrf == nil {
+		t.Fatal("missing csrf cookie")
+	}
+
+	form := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {reg.ClientID},
+		"redirect_uri":          {redirectURI},
+		"state":                 {"st1"},
+		"resource":              {resource},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"csrf_token":            {csrf.Value},
+		"password":              {secret},
+		"decision":              {"approve"},
+	}
+	postReq, _ := http.NewRequest(http.MethodPost, baseURL+"/oauth/authorize", strings.NewReader(form.Encode()))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.AddCookie(csrf)
+	postResp, err := hc.Do(postReq)
+	if err != nil || postResp.StatusCode != http.StatusFound {
+		t.Fatalf("authorize POST failed: err=%v resp=%v", err, postResp)
+	}
+	postResp.Body.Close()
+	loc, _ := url.Parse(postResp.Header.Get("Location"))
+	code := loc.Query().Get("code")
+
+	tokResp, err := hc.PostForm(baseURL+"/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {reg.ClientID},
+		"code":          {code},
+		"redirect_uri":  {redirectURI},
+		"code_verifier": {verifier},
+		"resource":      {resource},
+	})
+	if err != nil || tokResp.StatusCode != http.StatusOK {
+		t.Fatalf("token exchange failed: err=%v resp=%v", err, tokResp)
+	}
+	defer tokResp.Body.Close()
+	var tok struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.NewDecoder(tokResp.Body).Decode(&tok); err != nil {
+		t.Fatalf("decode token: %v", err)
+	}
+	return tok.AccessToken
 }
 
 func performOAuthPKCELogin(t *testing.T, baseURL, secret string) string {
