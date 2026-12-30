@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/charmbracelet/log"
@@ -33,7 +34,7 @@ func run() error {
 		return fmt.Errorf("create data directory: %w", err)
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	ctx = log.WithContext(ctx, logger)
 
@@ -108,10 +109,25 @@ func run() error {
 		if mcpRuntime.OAuth != nil && strings.TrimSpace(config.C.MCP.OAuth.PublicURL) == "" {
 			logger.Warn("MCP OAuth enabled without mcp.oauth.public_url; set public_url in production behind reverse proxies")
 		}
+		if mcpRuntime.OAuth != nil && strings.TrimSpace(config.C.MCP.OAuth.StateFile) == "" {
+			logger.Warn("MCP OAuth state_file is empty; registered clients and revoked refresh families will not persist across restarts")
+		}
 	}
 
-	var httpShutdown func(context.Context) error
-	var httpErrCh <-chan error
+	var httpShutdowns []func(context.Context) error
+	serveErrCh := make(chan error, 2)
+	watchErr := func(ch <-chan error) {
+		if ch == nil {
+			return
+		}
+		go func() {
+			if err, ok := <-ch; ok && err != nil {
+				serveErrCh <- fmt.Errorf("http server failed: %w", err)
+				logger.Errorf("HTTP server exited unexpectedly: %v", err)
+				cancel()
+			}
+		}()
+	}
 
 	switch {
 	case config.C.Api.Enable && mcpRuntime != nil && strings.TrimSpace(config.C.MCP.Addr) == "":
@@ -119,12 +135,17 @@ func run() error {
 		if err != nil {
 			return fmt.Errorf("start API+MCP server: %w", err)
 		}
-		httpShutdown = srv.Shutdown
-		httpErrCh = srv.Err()
+		httpShutdowns = append(httpShutdowns, srv.Shutdown)
+		watchErr(srv.Err())
 		log.Infof("API + MCP server started at %s (mcp=/mcp, auth=%s, docs=%t)", config.C.Api.Addr, mcpRuntime.AuthSummary(), config.C.Api.EnableDocs)
 	default:
 		if config.C.Api.Enable {
-			api.Serve(config.C.Api.Addr)
+			srv, err := api.ServeWithMux(config.C.Api.Addr, nil)
+			if err != nil {
+				return fmt.Errorf("start API server: %w", err)
+			}
+			httpShutdowns = append(httpShutdowns, srv.Shutdown)
+			watchErr(srv.Err())
 			log.Infof("API server started at %s (docs=%t)", config.C.Api.Addr, config.C.Api.EnableDocs)
 		}
 		if mcpRuntime != nil {
@@ -132,31 +153,22 @@ func run() error {
 			if err != nil {
 				return fmt.Errorf("start MCP server: %w", err)
 			}
-			httpShutdown = srv.Shutdown
-			httpErrCh = srv.Err()
+			httpShutdowns = append(httpShutdowns, srv.Shutdown)
+			watchErr(srv.Err())
 			log.Infof("MCP server started at %s (endpoint=/mcp, auth=%s)", config.C.MCP.Addr, mcpRuntime.AuthSummary())
 		}
 	}
 
-	// LIFO defer order: drain and stop the HTTP server completely BEFORE mcpRuntime.Close()
+	// LIFO defer order: drain and stop HTTP server(s) completely BEFORE mcpRuntime.Close()
 	// closes the audit log file.
-	if httpShutdown != nil {
+	if len(httpShutdowns) > 0 {
 		defer func() {
 			shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancelShutdown()
-			if err := httpShutdown(shutdownCtx); err != nil {
-				logger.Errorf("Failed to shut down HTTP server cleanly: %v", err)
-			}
-		}()
-	}
-
-	serveErrCh := make(chan error, 1)
-	if httpErrCh != nil {
-		go func() {
-			if err, ok := <-httpErrCh; ok && err != nil {
-				serveErrCh <- fmt.Errorf("http server failed: %w", err)
-				logger.Errorf("HTTP server exited unexpectedly: %v", err)
-				cancel()
+			for _, shutdown := range httpShutdowns {
+				if err := shutdown(shutdownCtx); err != nil {
+					logger.Errorf("Failed to shut down HTTP server cleanly: %v", err)
+				}
 			}
 		}()
 	}

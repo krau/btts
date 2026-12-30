@@ -61,21 +61,20 @@ func TestNewMuxHandlerPropagatesRequestCancellationToFiber(t *testing.T) {
 	t.Cleanup(func() { config.C = old })
 	config.C.Api.Key = ""
 
-	app := NewApp()
 	canceled := make(chan bool, 1)
 	started := make(chan struct{})
-	app.Get("/test-cancel", func(c fiber.Ctx) error {
-		close(started)
-		select {
-		case <-c.Context().Done():
-			canceled <- true
-		case <-time.After(2 * time.Second):
-			canceled <- false
-		}
-		return c.SendStatus(http.StatusOK)
-	})
-
-	ts := httptest.NewServer(NewMuxHandler(app, nil))
+	ts := httptest.NewServer(NewMuxHandler(nil, func(app *fiber.App) {
+		app.Get("/test-cancel", func(c fiber.Ctx) error {
+			close(started)
+			select {
+			case <-c.Context().Done():
+				canceled <- true
+			case <-time.After(2 * time.Second):
+				canceled <- false
+			}
+			return c.SendStatus(http.StatusOK)
+		})
+	}))
 	defer ts.Close()
 
 	reqCtx, cancel := context.WithCancel(context.Background())
@@ -108,8 +107,7 @@ func TestAPIAuthFailureRateLimitingAndIPv6Normalization(t *testing.T) {
 	config.C.Api.Key = "master-secret"
 	config.C.Api.EnableDocs = true
 
-	app := NewApp()
-	ts := httptest.NewServer(NewMuxHandler(app, nil))
+	ts := httptest.NewServer(NewMuxHandler(nil))
 	defer ts.Close()
 
 	// Exhaust the 20-burst auth-failure bucket across sibling IPv6 /64 addresses

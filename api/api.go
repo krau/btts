@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -13,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/go-playground/validator/v10"
@@ -70,10 +70,26 @@ func validateApiKey(ctx fiber.Ctx, key string) (bool, error) {
 
 const internalReqCtxHeader = "X-BTTS-Internal-Req-Ctx"
 
-var (
-	reqCtxSeq  atomic.Uint64
-	reqCtxPool sync.Map
-)
+type reqCtxBridge struct {
+	pool sync.Map
+}
+
+func (b *reqCtxBridge) bind(ctx context.Context) (string, func()) {
+	var raw [16]byte
+	_, _ = rand.Read(raw[:])
+	token := hex.EncodeToString(raw[:])
+	b.pool.Store(token, ctx)
+	return token, func() { b.pool.Delete(token) }
+}
+
+func (b *reqCtxBridge) take(token string) (context.Context, bool) {
+	v, ok := b.pool.LoadAndDelete(token)
+	if !ok {
+		return nil, false
+	}
+	httpCtx, ok := v.(context.Context)
+	return httpCtx, ok
+}
 
 func apiClientIP(c fiber.Ctx) string {
 	if c.IsProxyTrusted() {
@@ -135,6 +151,10 @@ func rateLimitedKeyAuth(limiter *oauth.IPRateLimiter, cfg keyauth.Config) fiber.
 
 // NewApp builds the configured Fiber application for BTTS HTTP API and Web UI.
 func NewApp() *fiber.App {
+	return newApp(nil)
+}
+
+func newApp(bridge *reqCtxBridge) *fiber.App {
 	app := fiber.New(
 		fiber.Config{
 			TrustProxy: true,
@@ -147,13 +167,14 @@ func NewApp() *fiber.App {
 			EnableIPValidation: true,
 		},
 	)
-	// Restore the net/http request context when served through ServeWithMux so
-	// Fiber handlers calling c.Context() observe client disconnects and shutdowns.
+	// Always strip any client-supplied internal header; only restore net/http request
+	// context when served through a MuxHandler backed by an instance-scoped bridge.
 	app.Use(func(c fiber.Ctx) error {
-		if id := c.Get(internalReqCtxHeader); id != "" {
+		token := c.Get(internalReqCtxHeader)
+		if token != "" {
 			c.Request().Header.Del(internalReqCtxHeader)
-			if v, ok := reqCtxPool.LoadAndDelete(id); ok {
-				if httpCtx, ok := v.(context.Context); ok {
+			if bridge != nil {
+				if httpCtx, ok := bridge.take(token); ok {
 					c.SetContext(httpCtx)
 				}
 			}
@@ -274,15 +295,25 @@ func (s *HTTPServer) Err() <-chan error {
 	return s.errCh
 }
 
-// Shutdown cancels long-lived stream contexts, drains in-flight requests,
-// and waits for Serve to exit before returning.
+// Shutdown drains in-flight requests first, then cancels long-lived stream contexts
+// (such as SSE) if shutdown has not completed within a brief grace period, and waits
+// for Serve to exit before returning.
 func (s *HTTPServer) Shutdown(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
 	s.once.Do(func() {
-		s.cancelBase()
+		drainGrace := 2 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			if half := time.Until(deadline) / 2; half < drainGrace {
+				drainGrace = max(half, 100*time.Millisecond)
+			}
+		}
+		timer := time.AfterFunc(drainGrace, s.cancelBase)
+		defer timer.Stop()
+
 		s.shutErr = s.srv.Shutdown(ctx)
+		s.cancelBase()
 		<-s.done
 	})
 	return s.shutErr
@@ -290,7 +321,18 @@ func (s *HTTPServer) Shutdown(ctx context.Context) error {
 
 // NewMuxHandler builds a net/http handler combining registered native routes (such as MCP/OAuth)
 // with the Fiber API/Web UI while propagating net/http request cancellation into Fiber.
-func NewMuxHandler(app *fiber.App, register func(mux *http.ServeMux)) http.Handler {
+func NewMuxHandler(register func(mux *http.ServeMux), customize ...func(app *fiber.App)) http.Handler {
+	bridge := &reqCtxBridge{}
+	app := newApp(bridge)
+	for _, fn := range customize {
+		if fn != nil {
+			fn(app)
+		}
+	}
+	return newMuxHandlerWithBridge(app, bridge, register)
+}
+
+func newMuxHandlerWithBridge(app *fiber.App, bridge *reqCtxBridge, register func(mux *http.ServeMux)) http.Handler {
 	mux := http.NewServeMux()
 	if register != nil {
 		register(mux)
@@ -305,11 +347,10 @@ func NewMuxHandler(app *fiber.App, register func(mux *http.ServeMux)) http.Handl
 	})
 	fiberHandler := adaptor.FiberApp(app)
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id := strconv.FormatUint(reqCtxSeq.Add(1), 36)
-		reqCtxPool.Store(id, r.Context())
-		defer reqCtxPool.Delete(id)
+		token, release := bridge.bind(r.Context())
+		defer release()
 		cp := r.Clone(r.Context())
-		cp.Header.Set(internalReqCtxHeader, id)
+		cp.Header.Set(internalReqCtxHeader, token)
 		fiberHandler.ServeHTTP(w, cp)
 	}))
 	return mux
@@ -322,13 +363,13 @@ func ServeWithMux(addr string, register func(mux *http.ServeMux)) (*HTTPServer, 
 	if err != nil {
 		return nil, fmt.Errorf("listen http server on %s: %w", addr, err)
 	}
-	handler := NewMuxHandler(NewApp(), register)
+	bridge := &reqCtxBridge{}
+	handler := newMuxHandlerWithBridge(newApp(bridge), bridge, register)
 
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	httpSrv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 15 * time.Second,
-		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		BaseContext: func(net.Listener) context.Context {
 			return baseCtx
