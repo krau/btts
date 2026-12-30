@@ -136,3 +136,26 @@ refresh_rotation_leeway = "5m"
 		t.Fatalf("unexpected mcp.oauth: %+v", C.MCP.OAuth)
 	}
 }
+
+func TestInitRespectsEnvOverridesWhenOmittedFromTOML(t *testing.T) {
+	old := C
+	t.Cleanup(func() { C = old })
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("config.toml", []byte("app_id = 1\napp_hash = \"x\"\nbot_token = \"x\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BTTS_API_ENABLE_DOCS", "true")
+	t.Setenv("BTTS_MCP_ENABLE", "true")
+	t.Setenv("BTTS_MCP_ADDR", "127.0.0.1:41234")
+	t.Setenv("BTTS_MCP_AUTH_TOKEN", "env-master-tok")
+	t.Setenv("BTTS_MCP_AUDIT_LOG", "data/logs/env_audit.jsonl")
+	t.Setenv("BTTS_MCP_OAUTH_SIGNING_SECRET", "env-signing-sec")
+	t.Setenv("BTTS_MCP_OAUTH_PUBLIC_URL", "https://env.example.com")
+
+	Init()
+	if !C.Api.EnableDocs || !C.MCP.Enable || C.MCP.Addr != "127.0.0.1:41234" ||
+		C.MCP.AuthToken != "env-master-tok" || C.MCP.AuditLog != "data/logs/env_audit.jsonl" ||
+		C.MCP.OAuth.SigningSecret != "env-signing-sec" || C.MCP.OAuth.PublicURL != "https://env.example.com" {
+		t.Fatalf("env overrides were not applied: api=%+v mcp=%+v", C.Api, C.MCP)
+	}
+}
