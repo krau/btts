@@ -42,14 +42,19 @@ const (
 	staticConfidentialAuthMethod = "client_secret_any"
 )
 
-var signingScryptSalt = []byte("btts-mcp-oauth-signing-v1-salt")
+var (
+	signingScryptSalt = []byte("btts-mcp-oauth-signing-v1-salt")
+	supportedScopes   = []string{DefaultScope}
+)
 
 // Grant binds an OAuth session to a specific subject and chat access boundary.
 type Grant struct {
-	Subject        string  `json:"sub,omitempty"`
-	Master         bool    `json:"master,omitempty"`
-	APIKeyID       uint    `json:"api_key_id,omitempty"`
-	AllowedChatIDs []int64 `json:"allowed_chat_ids,omitempty"`
+	Subject          string  `json:"sub,omitempty"`
+	Master           bool    `json:"master,omitempty"`
+	APIKeyID         uint    `json:"api_key_id,omitempty"`
+	StaticTokenName  string  `json:"static_token_name,omitempty"`
+	TokenFingerprint string  `json:"token_fp,omitempty"`
+	AllowedChatIDs   []int64 `json:"allowed_chat_ids,omitempty"`
 }
 
 func cloneGrant(g Grant) Grant {
@@ -68,59 +73,53 @@ type VerifiedToken struct {
 	Resource string
 }
 
+// HasScope reports whether space-delimited scopeStr contains requiredScope.
+func HasScope(scopeStr, requiredScope string) bool {
+	for _, s := range strings.Fields(scopeStr) {
+		if s == requiredScope {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeAndValidateScope(raw string) (string, error) {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return DefaultScope, nil
+	}
+	seen := make(map[string]struct{}, len(fields))
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if !slices.Contains(supportedScopes, f) {
+			return "", fmt.Errorf("unsupported scope %q (supported: %s)", f, strings.Join(supportedScopes, " "))
+		}
+		if _, dup := seen[f]; dup {
+			continue
+		}
+		seen[f] = struct{}{}
+		out = append(out, f)
+	}
+	return strings.Join(out, " "), nil
+}
+
 // Config configures the built-in MCP OAuth 2.1 authorization server.
 type Config struct {
-	// PublicURL is the external base URL (e.g. https://btts.example.com).
-	// Strongly recommended in production behind reverse proxies. When empty,
-	// the issuer is derived from the request Host (and proxy headers only when
-	// TrustProxyHeaders is true).
-	PublicURL string
-
-	// TrustProxyHeaders permits deriving scheme/host/client IP from X-Forwarded-*
-	// and Cloudflare headers when PublicURL is unset. Keep false unless strictly
-	// behind a trusted reverse proxy that strips client-supplied forwarded headers.
-	TrustProxyHeaders bool
-
-	// AdminPassword protects the browser consent page and derives HMAC token signing keys
-	// via scrypt when SigningSecret is empty. Required unless CredentialVerifier + SigningSecret are both set.
-	AdminPassword string
-
-	// AdminAllowedChats optionally restricts sessions authorized via AdminPassword
-	// to a specific list of chat IDs. Empty grants master (all indexed chats) access.
-	AdminAllowedChats []int64
-
-	// CredentialVerifier optionally validates non-admin credentials (such as scoped
-	// database sub-API keys or static scoped MCP tokens) entered on the consent page.
-	CredentialVerifier func(ctx context.Context, secret string) (Grant, bool)
-
-	// RefreshGrantResolver optionally re-validates a Grant during refresh_token exchange
-	// (for example, checking that a database sub-API key still exists and picking up updated chat scopes).
+	PublicURL            string
+	TrustProxyHeaders    bool
+	AdminPassword        string
+	AdminAllowedChats    []int64
+	CredentialVerifier   func(ctx context.Context, secret string) (Grant, bool)
 	RefreshGrantResolver func(ctx context.Context, g Grant) (Grant, bool)
+	SigningSecret        string
+	StateFile            string
+	DisableDCR           bool
+	StaticClientID       string
+	StaticClientSecret   string
+	StaticRedirectURIs   []string
 
-	// SigningSecret is an optional independent secret for HMAC token signing.
-	// When empty, a 32-byte key is derived deterministically from AdminPassword via scrypt.
-	SigningSecret string
-
-	// StateFile optionally persists dynamically registered clients and refresh token
-	// families to a 0600 JSON file so sessions survive restarts with strict rotation
-	// and reuse detection.
-	StateFile string
-
-	// DisableDCR disables RFC 7591 Dynamic Client Registration (/oauth/register).
-	DisableDCR bool
-
-	// StaticClientID / StaticClientSecret optionally pre-register a client.
-	// StaticRedirectURIs is required whenever StaticClientID is set.
-	StaticClientID     string
-	StaticClientSecret string
-	StaticRedirectURIs []string
-
-	AccessTokenTTL  time.Duration
-	RefreshTokenTTL time.Duration
-	// RefreshRotationLeeway permits idempotent replay of the immediately previous
-	// refresh token generation (Gen == current-1) within this window after rotation
-	// without revoking the family. Zero enforces strict single-use rotation;
-	// negative values are rejected.
+	AccessTokenTTL        time.Duration
+	RefreshTokenTTL       time.Duration
 	RefreshRotationLeeway time.Duration
 	Audit                 *audit.Logger
 }
@@ -150,27 +149,31 @@ type authCodeRecord struct {
 }
 
 type tokenPayload struct {
-	Type           string  `json:"typ"`
-	Subject        string  `json:"sub"`
-	ClientID       string  `json:"cid"`
-	Public         bool    `json:"pub,omitempty"`
-	Master         bool    `json:"mst,omitempty"`
-	APIKeyID       uint    `json:"kid,omitempty"`
-	AllowedChatIDs []int64 `json:"chats,omitempty"`
-	Scope          string  `json:"scp,omitempty"`
-	Resource       string  `json:"aud,omitempty"`
-	FamilyID       string  `json:"fid,omitempty"`
-	Gen            int     `json:"gen,omitempty"`
-	IssuedAt       int64   `json:"iat"`
-	Expires        int64   `json:"exp"`
+	Type             string  `json:"typ"`
+	Subject          string  `json:"sub"`
+	ClientID         string  `json:"cid"`
+	Public           bool    `json:"pub,omitempty"`
+	Master           bool    `json:"mst,omitempty"`
+	APIKeyID         uint    `json:"kid,omitempty"`
+	StaticTokenName  string  `json:"stn,omitempty"`
+	TokenFingerprint string  `json:"tfp,omitempty"`
+	AllowedChatIDs   []int64 `json:"chats,omitempty"`
+	Scope            string  `json:"scp,omitempty"`
+	Resource         string  `json:"aud,omitempty"`
+	FamilyID         string  `json:"fid,omitempty"`
+	Gen              int     `json:"gen,omitempty"`
+	IssuedAt         int64   `json:"iat"`
+	Expires          int64   `json:"exp"`
 }
 
 func (p *tokenPayload) grant() Grant {
 	return Grant{
-		Subject:        p.Subject,
-		Master:         p.Master,
-		APIKeyID:       p.APIKeyID,
-		AllowedChatIDs: append([]int64(nil), p.AllowedChatIDs...),
+		Subject:          p.Subject,
+		Master:           p.Master,
+		APIKeyID:         p.APIKeyID,
+		StaticTokenName:  p.StaticTokenName,
+		TokenFingerprint: p.TokenFingerprint,
+		AllowedChatIDs:   append([]int64(nil), p.AllowedChatIDs...),
 	}
 }
 
@@ -182,6 +185,7 @@ type Server struct {
 	stateFile             string
 	hasAdminPassword      bool
 	passwordHash          [32]byte
+	adminPasswordFP       string
 	adminAllowedChats     []int64
 	credentialVerifier    func(ctx context.Context, secret string) (Grant, bool)
 	refreshGrantResolver  func(ctx context.Context, g Grant) (Grant, bool)
@@ -215,7 +219,7 @@ func New(cfg Config) (*Server, error) {
 	pubURL := strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/")
 	if pubURL != "" {
 		u, err := url.Parse(pubURL)
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 			return nil, fmt.Errorf("invalid oauth public_url %q (expected scheme://host[:port])", cfg.PublicURL)
 		}
 	}
@@ -249,8 +253,10 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	var passHash [32]byte
+	var adminFP string
 	if hasAdminPass {
 		passHash = sha256.Sum256([]byte(cfg.AdminPassword))
+		adminFP = hex.EncodeToString(passHash[:16])
 	}
 
 	s := &Server{
@@ -260,6 +266,7 @@ func New(cfg Config) (*Server, error) {
 		stateFile:             stateFile,
 		hasAdminPassword:      hasAdminPass,
 		passwordHash:          passHash,
+		adminPasswordFP:       adminFP,
 		adminAllowedChats:     append([]int64(nil), cfg.AdminAllowedChats...),
 		credentialVerifier:    cfg.CredentialVerifier,
 		refreshGrantResolver:  cfg.RefreshGrantResolver,
@@ -323,17 +330,34 @@ func (s *Server) ClientIP(r *http.Request) string {
 	return ClientIP(r, s.trustProxyHeaders)
 }
 
+// RevalidateAdminGrant checks an admin-originated OAuth grant against current admin password
+// and AdminAllowedChats settings.
+func (s *Server) RevalidateAdminGrant(g Grant) (Grant, bool) {
+	if g.Subject != "admin" {
+		return g, true
+	}
+	if !s.hasAdminPassword {
+		return Grant{}, false
+	}
+	if g.TokenFingerprint != "" && subtle.ConstantTimeCompare([]byte(g.TokenFingerprint), []byte(s.adminPasswordFP)) != 1 {
+		return Grant{}, false
+	}
+	if len(s.adminAllowedChats) > 0 {
+		g.Master = false
+		g.AllowedChatIDs = append([]int64(nil), s.adminAllowedChats...)
+		return g, true
+	}
+	g.Master = true
+	g.AllowedChatIDs = nil
+	return g, true
+}
+
 // RegisterRoutes mounts all OAuth discovery and protocol endpoints onto mux.
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
-	// RFC 9728 Protected Resource Metadata (both root and resource-path forms).
 	mux.HandleFunc("/.well-known/oauth-protected-resource", s.handleProtectedResourceMetadata)
 	mux.HandleFunc("/.well-known/oauth-protected-resource/mcp", s.handleProtectedResourceMetadata)
-
-	// RFC 8414 Authorization Server Metadata (+ OIDC discovery fallback).
 	mux.HandleFunc("/.well-known/oauth-authorization-server", s.handleAuthServerMetadata)
 	mux.HandleFunc("/.well-known/openid-configuration", s.handleAuthServerMetadata)
-
-	// OAuth 2.1 + RFC 7591 Dynamic Client Registration endpoints.
 	mux.HandleFunc("/oauth/register", s.handleRegister)
 	mux.HandleFunc("/oauth/authorize", s.handleAuthorize)
 	mux.HandleFunc("/oauth/token", s.handleToken)
@@ -346,7 +370,7 @@ func (s *Server) ResourceMetadataURL(r *http.Request) string {
 
 // WWWAuthenticateHeader returns an RFC 9728 Bearer challenge header for /mcp.
 func (s *Server) WWWAuthenticateHeader(r *http.Request) string {
-	return fmt.Sprintf(`Bearer realm="btts-mcp", resource_metadata=%q`, s.ResourceMetadataURL(r))
+	return fmt.Sprintf(`Bearer realm="btts-mcp", resource_metadata=%q, scope=%q`, s.ResourceMetadataURL(r), DefaultScope)
 }
 
 // VerifyAccessToken validates a signed OAuth access token and returns its verified claims.
@@ -370,9 +394,16 @@ func (s *Server) verifyAccessTokenWithIssuer(token, issuer string) (*VerifiedTok
 	if payload.Resource != "" && issuer != "" && !resourceMatchesIssuer(payload.Resource, issuer) {
 		return nil, false
 	}
+	if !HasScope(payload.Scope, DefaultScope) {
+		return nil, false
+	}
+	grant, ok := s.RevalidateAdminGrant(payload.grant())
+	if !ok {
+		return nil, false
+	}
 	return &VerifiedToken{
 		ClientID: payload.ClientID,
-		Grant:    payload.grant(),
+		Grant:    grant,
 		Scope:    payload.Scope,
 		Resource: payload.Resource,
 	}, true
@@ -423,7 +454,7 @@ func sanitizeHostHeader(raw string) (string, bool) {
 		return "", false
 	}
 	u, err := url.Parse("http://" + h)
-	if err != nil || u.Host != h || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Host != h || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return "", false
 	}
 	return h, true
@@ -483,7 +514,7 @@ func (s *Server) handleProtectedResourceMetadata(w http.ResponseWriter, r *http.
 		Resource:               issuer + "/mcp",
 		AuthorizationServers:   []string{issuer},
 		BearerMethodsSupported: []string{"header"},
-		ScopesSupported:        []string{DefaultScope},
+		ScopesSupported:        append([]string(nil), supportedScopes...),
 	}
 	writeJSON(w, http.StatusOK, meta)
 }
@@ -508,7 +539,7 @@ func (s *Server) handleAuthServerMetadata(w http.ResponseWriter, r *http.Request
 		GrantTypesSupported:                        []string{"authorization_code", "refresh_token"},
 		TokenEndpointAuthMethodsSupported:          []string{"none", "client_secret_post", "client_secret_basic"},
 		CodeChallengeMethodsSupported:              []string{"S256"},
-		ScopesSupported:                            []string{DefaultScope},
+		ScopesSupported:                            append([]string(nil), supportedScopes...),
 		AuthorizationResponseIssParameterSupported: true,
 	}
 	if !s.IsDCRDisabled() {
@@ -537,7 +568,7 @@ type registerResponse struct {
 	ClientID                string   `json:"client_id"`
 	ClientSecret            string   `json:"client_secret,omitempty"`
 	ClientIDIssuedAt        int64    `json:"client_id_issued_at"`
-	ClientSecretExpiresAt   int64    `json:"client_secret_expires_at,omitempty"`
+	ClientSecretExpiresAt   *int64   `json:"client_secret_expires_at,omitempty"`
 	ClientName              string   `json:"client_name,omitempty"`
 	RedirectURIs            []string `json:"redirect_uris"`
 	GrantTypes              []string `json:"grant_types"`
@@ -562,7 +593,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	if ok, retryAfter := s.registerLimiter.Allow(s.ClientIP(r)); !ok {
 		s.logAudit(r, "oauth_register", "", false, "rate limit exceeded")
-		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(retryAfter.Seconds()))))
+		w.Header().Set("Retry-After", strconv.Itoa(RetryAfterSeconds(retryAfter)))
 		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many registration requests; try again later")
 		return
 	}
@@ -580,6 +611,12 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	for _, ru := range req.RedirectURIs {
 		if err := validateRedirectURI(ru); err != nil {
 			writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", err.Error())
+			return
+		}
+	}
+	if strings.TrimSpace(req.Scope) != "" {
+		if _, err := normalizeAndValidateScope(req.Scope); err != nil {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", err.Error())
 			return
 		}
 	}
@@ -621,8 +658,12 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	var evictedClient *registeredClient
+	var evictedIndex int
 	if len(s.dynamicOrder) >= maxDynamicClients {
-		if !s.evictOldestUnauthorizedClientLocked() {
+		var evicted bool
+		evictedClient, evictedIndex, evicted = s.evictOldestUnauthorizedClientLocked()
+		if !evicted {
 			s.mu.Unlock()
 			s.logAudit(r, "oauth_register", "", false, "dynamic client capacity full")
 			writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "registered client capacity reached")
@@ -631,7 +672,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	s.clients[clientID] = rc
 	s.dynamicOrder = append(s.dynamicOrder, clientID)
-	_ = s.saveStateLocked()
+	if err := s.saveStateLocked(); err != nil {
+		delete(s.clients, clientID)
+		s.dynamicOrder = s.dynamicOrder[:len(s.dynamicOrder)-1]
+		if evictedClient != nil {
+			s.clients[evictedClient.ClientID] = evictedClient
+			s.dynamicOrder = slices.Insert(s.dynamicOrder, evictedIndex, evictedClient.ClientID)
+		}
+		s.mu.Unlock()
+		s.logAudit(r, "oauth_register", clientID, false, "persist oauth state: "+err.Error())
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to persist client registration")
+		return
+	}
 	s.mu.Unlock()
 
 	s.logAudit(r, "oauth_register", clientID, true, "")
@@ -647,25 +699,28 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		ResponseTypes:           []string{"code"},
 		TokenEndpointAuthMethod: authMethod,
 	}
+	if clientSecret != "" {
+		resp.ClientSecretExpiresAt = new(int64(0))
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 	writeJSON(w, http.StatusCreated, resp)
 }
 
-func (s *Server) evictOldestUnauthorizedClientLocked() bool {
+func (s *Server) evictOldestUnauthorizedClientLocked() (*registeredClient, int, bool) {
 	for i, cid := range s.dynamicOrder {
 		c, ok := s.clients[cid]
 		if !ok {
 			s.dynamicOrder = append(s.dynamicOrder[:i], s.dynamicOrder[i+1:]...)
-			return true
+			return nil, i, true
 		}
 		if !c.Static && !c.Authorized {
 			delete(s.clients, cid)
 			s.dynamicOrder = append(s.dynamicOrder[:i], s.dynamicOrder[i+1:]...)
-			return true
+			return c, i, true
 		}
 	}
-	return false
+	return nil, -1, false
 }
 
 func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
@@ -701,11 +756,18 @@ type authorizeParams struct {
 	ErrorMsg            string
 }
 
+type authorizeRedirectError struct {
+	RedirectURI string
+	State       string
+	Code        string
+	Description string
+}
+
+func (e *authorizeRedirectError) Error() string {
+	return e.Code + ": " + e.Description
+}
+
 func (s *Server) validateAuthorizeRequest(r *http.Request, q url.Values) (*authorizeParams, *registeredClient, error) {
-	responseType := strings.TrimSpace(q.Get("response_type"))
-	if responseType != "code" {
-		return nil, nil, errors.New("unsupported response_type (expected code)")
-	}
 	clientID := strings.TrimSpace(q.Get("client_id"))
 	if clientID == "" {
 		return nil, nil, errors.New("missing client_id")
@@ -721,28 +783,59 @@ func (s *Server) validateAuthorizeRequest(r *http.Request, q url.Values) (*autho
 	if !ok {
 		return nil, nil, errors.New("unknown client_id")
 	}
-
 	if !slices.Contains(client.RedirectURIs, redirectURI) {
 		return nil, nil, errors.New("redirect_uri is not registered for this client")
+	}
+
+	// Once client_id and redirect_uri are verified, protocol errors may be redirected per OAuth 2.1.
+	state := q.Get("state")
+	responseType := strings.TrimSpace(q.Get("response_type"))
+	if responseType != "code" {
+		return nil, nil, &authorizeRedirectError{
+			RedirectURI: redirectURI,
+			State:       state,
+			Code:        "unsupported_response_type",
+			Description: "unsupported response_type (expected code)",
+		}
 	}
 
 	challenge := strings.TrimSpace(q.Get("code_challenge"))
 	method := strings.TrimSpace(q.Get("code_challenge_method"))
 	if !client.HasSecret && challenge == "" {
-		return nil, nil, errors.New("PKCE code_challenge is required for public clients")
+		return nil, nil, &authorizeRedirectError{
+			RedirectURI: redirectURI,
+			State:       state,
+			Code:        "invalid_request",
+			Description: "PKCE code_challenge is required for public clients",
+		}
 	}
 	if challenge != "" && method != "S256" {
-		return nil, nil, errors.New("unsupported code_challenge_method (only S256 is supported)")
+		return nil, nil, &authorizeRedirectError{
+			RedirectURI: redirectURI,
+			State:       state,
+			Code:        "invalid_request",
+			Description: "unsupported code_challenge_method (only S256 is supported)",
+		}
 	}
 
 	resource := strings.TrimSpace(q.Get("resource"))
 	if resource != "" && !resourceMatchesIssuer(resource, s.issuerForRequest(r)) {
-		return nil, nil, errors.New("invalid resource target")
+		return nil, nil, &authorizeRedirectError{
+			RedirectURI: redirectURI,
+			State:       state,
+			Code:        "invalid_target",
+			Description: "invalid resource target",
+		}
 	}
 
-	scope := strings.TrimSpace(q.Get("scope"))
-	if scope == "" {
-		scope = DefaultScope
+	scope, err := normalizeAndValidateScope(q.Get("scope"))
+	if err != nil {
+		return nil, nil, &authorizeRedirectError{
+			RedirectURI: redirectURI,
+			State:       state,
+			Code:        "invalid_scope",
+			Description: err.Error(),
+		}
 	}
 
 	parsedRedirect, _ := url.Parse(redirectURI)
@@ -755,7 +848,7 @@ func (s *Server) validateAuthorizeRequest(r *http.Request, q url.Values) (*autho
 		ClientName:          clientName,
 		RedirectURI:         redirectURI,
 		RedirectHost:        parsedRedirect.Host,
-		State:               q.Get("state"),
+		State:               state,
 		Scope:               scope,
 		Resource:            resource,
 		CodeChallenge:       challenge,
@@ -764,10 +857,24 @@ func (s *Server) validateAuthorizeRequest(r *http.Request, q url.Values) (*autho
 	}, client, nil
 }
 
+func (s *Server) writeAuthorizeValidationError(w http.ResponseWriter, r *http.Request, err error) {
+	var redirErr *authorizeRedirectError
+	if errors.As(err, &redirErr) {
+		redirectWithQuery(w, r, redirErr.RedirectURI, url.Values{
+			"error":             {redirErr.Code},
+			"error_description": {redirErr.Description},
+			"state":             optionalSlice(redirErr.State),
+			"iss":               {s.issuerForRequest(r)},
+		})
+		return
+	}
+	http.Error(w, "OAuth authorization error: "+err.Error(), http.StatusBadRequest)
+}
+
 func (s *Server) handleAuthorizeGET(w http.ResponseWriter, r *http.Request) {
 	params, _, err := s.validateAuthorizeRequest(r, r.URL.Query())
 	if err != nil {
-		http.Error(w, "OAuth authorization error: "+err.Error(), http.StatusBadRequest)
+		s.writeAuthorizeValidationError(w, r, err)
 		return
 	}
 
@@ -802,14 +909,16 @@ func (s *Server) authenticateConsent(ctx context.Context, secret string) (Grant,
 		if subtle.ConstantTimeCompare(providedHash[:], s.passwordHash[:]) == 1 {
 			if len(s.adminAllowedChats) > 0 {
 				return Grant{
-					Subject:        "admin",
-					Master:         false,
-					AllowedChatIDs: append([]int64(nil), s.adminAllowedChats...),
+					Subject:          "admin",
+					Master:           false,
+					TokenFingerprint: s.adminPasswordFP,
+					AllowedChatIDs:   append([]int64(nil), s.adminAllowedChats...),
 				}, true
 			}
 			return Grant{
-				Subject: "admin",
-				Master:  true,
+				Subject:          "admin",
+				Master:           true,
+				TokenFingerprint: s.adminPasswordFP,
 			}, true
 		}
 	}
@@ -830,7 +939,7 @@ func (s *Server) authenticateConsent(ctx context.Context, secret string) (Grant,
 func (s *Server) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
 	if ok, retryAfter := s.authorizeLimiter.Allow(s.ClientIP(r)); !ok {
 		s.logAudit(r, "oauth_authorize", "", false, "rate limit exceeded")
-		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(retryAfter.Seconds()))))
+		w.Header().Set("Retry-After", strconv.Itoa(RetryAfterSeconds(retryAfter)))
 		http.Error(w, "too many authorization attempts; please try again later", http.StatusTooManyRequests)
 		return
 	}
@@ -843,7 +952,7 @@ func (s *Server) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
 
 	params, _, err := s.validateAuthorizeRequest(r, r.PostForm)
 	if err != nil {
-		http.Error(w, "OAuth authorization error: "+err.Error(), http.StatusBadRequest)
+		s.writeAuthorizeValidationError(w, r, err)
 		return
 	}
 
@@ -903,9 +1012,23 @@ func (s *Server) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:           now.Add(authCodeTTL),
 	}
 	if c, ok := s.clients[params.ClientID]; ok {
+		prevAuth, prevUsed := c.Authorized, c.LastUsedAt
 		c.Authorized = true
 		c.LastUsedAt = now
-		_ = s.saveStateLocked()
+		if err := s.saveStateLocked(); err != nil {
+			delete(s.codes, code)
+			c.Authorized = prevAuth
+			c.LastUsedAt = prevUsed
+			s.mu.Unlock()
+			s.logAudit(r, "oauth_authorize", params.ClientID, false, "persist oauth state: "+err.Error())
+			redirectWithQuery(w, r, params.RedirectURI, url.Values{
+				"error":             {"server_error"},
+				"error_description": {"failed to persist authorization state"},
+				"state":             optionalSlice(params.State),
+				"iss":               {issuer},
+			})
+			return
+		}
 	}
 	s.mu.Unlock()
 
@@ -950,7 +1073,7 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	}
 	if ok, retryAfter := s.tokenLimiter.Allow(s.ClientIP(r)); !ok {
 		s.logAudit(r, "oauth_token", "", false, "rate limit exceeded")
-		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(retryAfter.Seconds()))))
+		w.Header().Set("Retry-After", strconv.Itoa(RetryAfterSeconds(retryAfter)))
 		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many token requests; try again later")
 		return
 	}
@@ -967,7 +1090,7 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if creds.ClientID == "" {
-		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "missing client_id")
+		writeOAuthInvalidClient(w, creds.UsedBasic, "missing client_id")
 		return
 	}
 
@@ -982,12 +1105,12 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	if !ok {
 		s.logAudit(r, "oauth_token", creds.ClientID, false, "unknown client_id")
-		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "unknown client")
+		writeOAuthInvalidClient(w, creds.UsedBasic, "unknown client")
 		return
 	}
 	if err := verifyClientAuth(client, creds); err != nil {
 		s.logAudit(r, "oauth_token", creds.ClientID, false, err.Error())
-		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", err.Error())
+		writeOAuthInvalidClient(w, creds.UsedBasic, err.Error())
 		return
 	}
 
@@ -1061,8 +1184,9 @@ func (s *Server) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, cli
 	now := s.now()
 	s.mu.Lock()
 	s.pruneExpiredFamiliesLocked(now)
+	var evictedFamily *refreshFamily
 	if len(s.refreshFamilies) >= maxRefreshFamilies {
-		s.evictOldestFamilyLocked()
+		evictedFamily = s.evictOldestFamilyLocked()
 	}
 	s.refreshFamilies[familyID] = &refreshFamily{
 		FamilyID:   familyID,
@@ -1074,9 +1198,21 @@ func (s *Server) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, cli
 		Generation: 1,
 		ExpiresAt:  now.Add(s.refreshTokenTTL),
 	}
+	prevAuth, prevUsed := client.Authorized, client.LastUsedAt
 	client.Authorized = true
 	client.LastUsedAt = now
-	_ = s.saveStateLocked()
+	if err := s.saveStateLocked(); err != nil {
+		delete(s.refreshFamilies, familyID)
+		if evictedFamily != nil {
+			s.refreshFamilies[evictedFamily.FamilyID] = evictedFamily
+		}
+		client.Authorized = prevAuth
+		client.LastUsedAt = prevUsed
+		s.mu.Unlock()
+		s.logAudit(r, "oauth_token", client.ClientID, false, "persist oauth state: "+err.Error())
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to persist session state")
+		return
+	}
 	s.mu.Unlock()
 
 	resp, err := s.issueTokenPair(client.ClientID, !client.HasSecret, rec.Grant, rec.Scope, resource, familyID, 1)
@@ -1111,8 +1247,25 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token audience mismatch")
 		return
 	}
+	if !HasScope(payload.Scope, DefaultScope) {
+		s.logAudit(r, "oauth_refresh", creds.ClientID, false, "invalid refresh_token scope")
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token scope is not valid")
+		return
+	}
+	if reqScope := strings.TrimSpace(r.PostForm.Get("scope")); reqScope != "" {
+		if _, err := normalizeAndValidateScope(reqScope); err != nil {
+			s.logAudit(r, "oauth_refresh", creds.ClientID, false, "invalid requested refresh scope")
+			writeOAuthError(w, http.StatusBadRequest, "invalid_scope", err.Error())
+			return
+		}
+	}
 
-	grant := payload.grant()
+	grant, ok := s.RevalidateAdminGrant(payload.grant())
+	if !ok {
+		s.logAudit(r, "oauth_refresh", creds.ClientID, false, "admin grant revoked")
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "authorization grant is no longer valid")
+		return
+	}
 	if s.refreshGrantResolver != nil {
 		resolved, ok := s.refreshGrantResolver(r.Context(), grant)
 		if !ok {
@@ -1130,20 +1283,20 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 		if err := verifyClientAuth(client, creds); err != nil {
 			s.mu.Unlock()
 			s.logAudit(r, "oauth_refresh", creds.ClientID, false, err.Error())
-			writeOAuthError(w, http.StatusUnauthorized, "invalid_client", err.Error())
+			writeOAuthInvalidClient(w, creds.UsedBasic, err.Error())
 			return
 		}
 	} else {
 		if s.stateFile != "" || !payload.Public || s.disableDCR {
 			s.mu.Unlock()
 			s.logAudit(r, "oauth_refresh", creds.ClientID, false, "unknown client")
-			writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "unknown client")
+			writeOAuthInvalidClient(w, creds.UsedBasic, "unknown client")
 			return
 		}
 		if creds.UsedBasic || creds.ClientSecret != "" {
 			s.mu.Unlock()
 			s.logAudit(r, "oauth_refresh", creds.ClientID, false, "unexpected credentials for public client")
-			writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "public client must not send client_secret")
+			writeOAuthInvalidClient(w, creds.UsedBasic, "public client must not send client_secret")
 			return
 		}
 	}
@@ -1159,6 +1312,13 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 
 	rf, hasFamily := s.refreshFamilies[familyID]
 	graceReplay := false
+	var prevFamily refreshFamily
+	var evictedFamily *refreshFamily
+	var prevLastUsed time.Time
+	if ok {
+		prevLastUsed = client.LastUsedAt
+	}
+
 	if hasFamily {
 		if rf.Revoked || rf.ClientID != creds.ClientID || now.After(rf.ExpiresAt) {
 			s.mu.Unlock()
@@ -1176,13 +1336,19 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 				graceReplay = true
 			} else {
 				rf.Revoked = true
-				_ = s.saveStateLocked()
+				saveErr := s.saveStateLocked()
 				s.mu.Unlock()
-				s.logAudit(r, "oauth_refresh", creds.ClientID, false, "refresh_token reuse detected; family revoked")
+				errMsg := "refresh_token reuse detected; family revoked"
+				if saveErr != nil {
+					errMsg += "; state persist failed: " + saveErr.Error()
+				}
+				s.logAudit(r, "oauth_refresh", creds.ClientID, false, errMsg)
 				writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token reuse detected; session revoked")
 				return
 			}
 		} else {
+			prevFamily = *rf
+			prevFamily.Grant = cloneGrant(rf.Grant)
 			rf.Generation++
 			rf.RotatedAt = now
 			rf.ExpiresAt = now.Add(s.refreshTokenTTL)
@@ -1199,7 +1365,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 		nextGen = payload.Gen + 1
 		s.pruneExpiredFamiliesLocked(now)
 		if len(s.refreshFamilies) >= maxRefreshFamilies {
-			s.evictOldestFamilyLocked()
+			evictedFamily = s.evictOldestFamilyLocked()
 		}
 		s.refreshFamilies[familyID] = &refreshFamily{
 			FamilyID:   familyID,
@@ -1218,7 +1384,23 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 		client.LastUsedAt = now
 	}
 	if !graceReplay {
-		_ = s.saveStateLocked()
+		if err := s.saveStateLocked(); err != nil {
+			if hasFamily {
+				*rf = prevFamily
+			} else {
+				delete(s.refreshFamilies, familyID)
+				if evictedFamily != nil {
+					s.refreshFamilies[evictedFamily.FamilyID] = evictedFamily
+				}
+			}
+			if ok {
+				client.LastUsedAt = prevLastUsed
+			}
+			s.mu.Unlock()
+			s.logAudit(r, "oauth_refresh", creds.ClientID, false, "persist oauth state: "+err.Error())
+			writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to persist refresh state")
+			return
+		}
 	}
 	s.mu.Unlock()
 
@@ -1231,7 +1413,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) evictOldestFamilyLocked() {
+func (s *Server) evictOldestFamilyLocked() *refreshFamily {
 	var oldestID string
 	var oldestExp time.Time
 	first := true
@@ -1242,9 +1424,12 @@ func (s *Server) evictOldestFamilyLocked() {
 			first = false
 		}
 	}
-	if oldestID != "" {
-		delete(s.refreshFamilies, oldestID)
+	if oldestID == "" {
+		return nil
 	}
+	evicted := s.refreshFamilies[oldestID]
+	delete(s.refreshFamilies, oldestID)
+	return evicted
 }
 
 func (s *Server) issueTokenPair(clientID string, isPublic bool, grant Grant, scope, resource, familyID string, gen int) (*tokenResponse, error) {
@@ -1254,35 +1439,39 @@ func (s *Server) issueTokenPair(clientID string, isPublic bool, grant Grant, sco
 		subject = "owner"
 	}
 	at, err := s.signToken(tokenPayload{
-		Type:           "at",
-		Subject:        subject,
-		ClientID:       clientID,
-		Public:         isPublic,
-		Master:         grant.Master,
-		APIKeyID:       grant.APIKeyID,
-		AllowedChatIDs: append([]int64(nil), grant.AllowedChatIDs...),
-		Scope:          scope,
-		Resource:       resource,
-		IssuedAt:       now.Unix(),
-		Expires:        now.Add(s.accessTokenTTL).Unix(),
+		Type:             "at",
+		Subject:          subject,
+		ClientID:         clientID,
+		Public:           isPublic,
+		Master:           grant.Master,
+		APIKeyID:         grant.APIKeyID,
+		StaticTokenName:  grant.StaticTokenName,
+		TokenFingerprint: grant.TokenFingerprint,
+		AllowedChatIDs:   append([]int64(nil), grant.AllowedChatIDs...),
+		Scope:            scope,
+		Resource:         resource,
+		IssuedAt:         now.Unix(),
+		Expires:          now.Add(s.accessTokenTTL).Unix(),
 	})
 	if err != nil {
 		return nil, err
 	}
 	rt, err := s.signToken(tokenPayload{
-		Type:           "rt",
-		Subject:        subject,
-		ClientID:       clientID,
-		Public:         isPublic,
-		Master:         grant.Master,
-		APIKeyID:       grant.APIKeyID,
-		AllowedChatIDs: append([]int64(nil), grant.AllowedChatIDs...),
-		Scope:          scope,
-		Resource:       resource,
-		FamilyID:       familyID,
-		Gen:            gen,
-		IssuedAt:       now.Unix(),
-		Expires:        now.Add(s.refreshTokenTTL).Unix(),
+		Type:             "rt",
+		Subject:          subject,
+		ClientID:         clientID,
+		Public:           isPublic,
+		Master:           grant.Master,
+		APIKeyID:         grant.APIKeyID,
+		StaticTokenName:  grant.StaticTokenName,
+		TokenFingerprint: grant.TokenFingerprint,
+		AllowedChatIDs:   append([]int64(nil), grant.AllowedChatIDs...),
+		Scope:            scope,
+		Resource:         resource,
+		FamilyID:         familyID,
+		Gen:              gen,
+		IssuedAt:         now.Unix(),
+		Expires:          now.Add(s.refreshTokenTTL).Unix(),
 	})
 	if err != nil {
 		return nil, err
@@ -1441,7 +1630,7 @@ func validateRedirectURI(raw string) error {
 		return errors.New("redirect_uri is required")
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.Fragment != "" {
+	if err != nil || u.Host == "" || u.Hostname() == "" || u.Fragment != "" {
 		return errors.New("redirect_uri must be a valid absolute URI without fragment")
 	}
 	switch strings.ToLower(u.Scheme) {
@@ -1496,6 +1685,13 @@ func writeOAuthError(w http.ResponseWriter, status int, code, desc string) {
 		"error":             code,
 		"error_description": desc,
 	})
+}
+
+func writeOAuthInvalidClient(w http.ResponseWriter, usedBasic bool, desc string) {
+	if usedBasic {
+		w.Header().Set("WWW-Authenticate", `Basic realm="btts-mcp"`)
+	}
+	writeOAuthError(w, http.StatusUnauthorized, "invalid_client", desc)
 }
 
 func randomHex(nBytes int) (string, error) {

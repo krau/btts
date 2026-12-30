@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -17,6 +18,7 @@ type tokenBucket struct {
 }
 
 // IPRateLimiter is a bounded-memory per-IP token bucket limiter.
+// Non-loopback IPv6 addresses are normalized to their /64 prefix for bucket keying.
 type IPRateLimiter struct {
 	mu           sync.Mutex
 	burst        float64
@@ -43,21 +45,48 @@ func NewIPRateLimiter(burst int, refillPerSec float64) *IPRateLimiter {
 	}
 }
 
+// IsLimited reports whether key is currently exhausted without consuming a token.
+// Use this to block throttled callers before executing expensive verification or DB queries.
+func (l *IPRateLimiter) IsLimited(key string) (bool, time.Duration) {
+	if l == nil {
+		return false, 0
+	}
+	k := rateLimitKey(key)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+
+	b, ok := l.buckets[k]
+	if !ok {
+		return false, 0
+	}
+	elapsed := now.Sub(b.lastSeen).Seconds()
+	tokens := b.tokens
+	if elapsed > 0 {
+		tokens = min(l.burst, tokens+elapsed*l.refillPerSec)
+	}
+	if tokens >= 1 {
+		return false, 0
+	}
+	needed := 1 - tokens
+	wait := time.Duration(math.Ceil((needed / l.refillPerSec) * float64(time.Second)))
+	return true, max(wait, time.Second)
+}
+
 // Allow consumes one token for key and reports whether the request is permitted.
 // When denied, retryAfter indicates how long the caller should wait before retrying.
 func (l *IPRateLimiter) Allow(key string) (bool, time.Duration) {
 	if l == nil {
 		return true, 0
 	}
-	if key == "" {
-		key = "unknown"
-	}
+	k := rateLimitKey(key)
 
-	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := l.now()
 
-	b, ok := l.buckets[key]
+	b, ok := l.buckets[k]
 	if !ok {
 		if len(l.buckets) >= l.maxEntries {
 			l.evictLocked(now)
@@ -66,7 +95,7 @@ func (l *IPRateLimiter) Allow(key string) (bool, time.Duration) {
 			tokens:   l.burst,
 			lastSeen: now,
 		}
-		l.buckets[key] = b
+		l.buckets[k] = b
 	} else {
 		elapsed := now.Sub(b.lastSeen).Seconds()
 		if elapsed > 0 {
@@ -81,7 +110,7 @@ func (l *IPRateLimiter) Allow(key string) (bool, time.Duration) {
 	}
 
 	needed := 1 - b.tokens
-	wait := time.Duration((needed / l.refillPerSec) * float64(time.Second))
+	wait := time.Duration(math.Ceil((needed / l.refillPerSec) * float64(time.Second)))
 	return false, max(wait, time.Second)
 }
 
@@ -110,8 +139,36 @@ func (l *IPRateLimiter) evictLocked(now time.Time) {
 	}
 }
 
+// RetryAfterSeconds rounds retryAfter up to whole seconds (minimum 1) so
+// Retry-After never advertises a retry before a token is available.
+func RetryAfterSeconds(d time.Duration) int {
+	if d <= 0 {
+		return 1
+	}
+	return max(1, int(math.Ceil(d.Seconds())))
+}
+
+// rateLimitKey normalizes non-loopback IPv6 addresses to their /64 prefix so
+// clients with a /64 allocation cannot bypass limits by rotating host bits.
+func rateLimitKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "unknown"
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return s
+	}
+	addr = addr.Unmap()
+	if addr.Is6() && !addr.IsLoopback() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
+}
+
 // ClientIP extracts the caller IP address from r. Proxy headers (CF-Connecting-IP, X-Forwarded-For)
-// are only consulted when trustProxy is true.
+// are only consulted when trustProxy is true. For X-Forwarded-For, the rightmost valid IP
+// (appended by the trusted edge proxy) is preferred over client-supplied leftmost values.
 func ClientIP(r *http.Request, trustProxy bool) string {
 	if r == nil {
 		return ""
@@ -121,9 +178,11 @@ func ClientIP(r *http.Request, trustProxy bool) string {
 			return ip
 		}
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			first, _, _ := strings.Cut(xff, ",")
-			if ip := parseHeaderIP(first); ip != "" {
-				return ip
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if ip := parseHeaderIP(parts[i]); ip != "" {
+					return ip
+				}
 			}
 		}
 	}
@@ -143,5 +202,5 @@ func parseHeaderIP(raw string) string {
 	if err != nil {
 		return ""
 	}
-	return addr.String()
+	return addr.Unmap().String()
 }

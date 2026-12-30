@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
+
+const maxStateFileBytes = 16 << 20
 
 type refreshFamily struct {
 	FamilyID   string    `json:"family_id"`
@@ -71,16 +75,35 @@ func (s *Server) loadState() error {
 		}
 		return fmt.Errorf("stat oauth state file %q: %w", s.stateFile, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("oauth state file %q must not be a symlink", s.stateFile)
-	}
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("oauth state file %q must be a regular file", s.stateFile)
 	}
 
-	raw, err := os.ReadFile(s.stateFile)
+	f, err := openReadNoFollow(s.stateFile)
+	if err != nil {
+		return fmt.Errorf("open oauth state file %q: %w", s.stateFile, err)
+	}
+	defer f.Close()
+
+	openedInfo, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat opened oauth state file %q: %w", s.stateFile, err)
+	}
+	if !openedInfo.Mode().IsRegular() {
+		return fmt.Errorf("oauth state file %q must be a regular file", s.stateFile)
+	}
+	if runtime.GOOS != "windows" && openedInfo.Mode().Perm() != 0o600 {
+		if err := f.Chmod(0o600); err != nil {
+			return fmt.Errorf("chmod oauth state file %q: %w", s.stateFile, err)
+		}
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxStateFileBytes+1))
 	if err != nil {
 		return fmt.Errorf("read oauth state file %q: %w", s.stateFile, err)
+	}
+	if len(raw) > maxStateFileBytes {
+		return fmt.Errorf("oauth state file %q exceeds %d bytes", s.stateFile, maxStateFileBytes)
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return nil
@@ -173,8 +196,8 @@ func (s *Server) saveStateLocked() error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create oauth state dir %q: %w", dir, err)
 	}
-	if info, err := os.Lstat(s.stateFile); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("oauth state file %q must not be a symlink", s.stateFile)
+	if info, err := os.Lstat(s.stateFile); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("oauth state file %q must be a regular file", s.stateFile)
 	}
 
 	tmp, err := os.CreateTemp(dir, ".btts-mcp-oauth-state-*.tmp")
@@ -208,6 +231,7 @@ func (s *Server) saveStateLocked() error {
 		return fmt.Errorf("replace oauth state file: %w", err)
 	}
 	cleanupTmp = false
+	syncDir(dir)
 	return nil
 }
 

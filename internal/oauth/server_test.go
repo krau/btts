@@ -361,3 +361,132 @@ func TestOAuthStrictRotationReuseDetectionAndPersistence(t *testing.T) {
 		t.Fatalf("expected family revocation to reject tok2, got status=%d", afterRevoke.StatusCode)
 	}
 }
+
+func TestOAuthHardeningScopesRateLimitPersistenceAndRFC(t *testing.T) {
+	// 1. Reject empty hostname in PublicURL and redirect URI.
+	if _, err := New(Config{PublicURL: "https://:443", AdminPassword: "pw"}); err == nil {
+		t.Fatal("expected error for empty hostname in PublicURL")
+	}
+	if err := validateRedirectURI("https://:443/cb"); err == nil {
+		t.Fatal("expected error for empty hostname in redirect_uri")
+	}
+
+	// 2. X-Forwarded-For uses rightmost valid IP; IPv6 rate limiting normalizes to /64; RetryAfter rounds up.
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("X-Forwarded-For", "198.51.100.1, 203.0.113.9")
+	if got := ClientIP(req, true); got != "203.0.113.9" {
+		t.Fatalf("ClientIP rightmost XFF=%q, want 203.0.113.9", got)
+	}
+
+	lim := NewIPRateLimiter(2, 1.0/60.0)
+	if ok, _ := lim.Allow("2001:db8:abcd:0001::1"); !ok {
+		t.Fatal("first ipv6 allow failed")
+	}
+	if ok, _ := lim.Allow("2001:db8:abcd:0001::2"); !ok {
+		t.Fatal("second ipv6 allow failed")
+	}
+	if limited, wait := lim.IsLimited("2001:db8:abcd:0001::ffff"); !limited || RetryAfterSeconds(wait) < 1 {
+		t.Fatalf("expected /64 sibling IPv6 to be limited, limited=%v wait=%v", limited, wait)
+	}
+	if got := RetryAfterSeconds(1200 * time.Millisecond); got != 2 {
+		t.Fatalf("RetryAfterSeconds(1.2s)=%d, want 2", got)
+	}
+
+	// 3. Scope validation, confidential DCR client_secret_expires_at, and 401 Basic WWW-Authenticate.
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(stateFile, []byte(`{"version":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(Config{
+		AdminPassword: "pw",
+		SigningSecret: "sig",
+		StateFile:     stateFile,
+	})
+	if err != nil {
+		t.Fatalf("oauth.New: %v", err)
+	}
+	info, _ := os.Stat(stateFile)
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected loadState to tighten perm to 0600, got %o", info.Mode().Perm())
+	}
+
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// Confidential DCR must return client_secret_expires_at: 0.
+	regBody, _ := json.Marshal(map[string]any{
+		"client_name":                "ConfClient",
+		"redirect_uris":              []string{"http://127.0.0.1:8888/cb"},
+		"token_endpoint_auth_method": "client_secret_basic",
+	})
+	regResp, err := http.Post(ts.URL+"/oauth/register", "application/json", bytes.NewReader(regBody))
+	if err != nil || regResp.StatusCode != http.StatusCreated {
+		t.Fatalf("confidential register failed: err=%v resp=%v", err, regResp)
+	}
+	var regMap map[string]any
+	_ = json.NewDecoder(regResp.Body).Decode(&regMap)
+	regResp.Body.Close()
+	if exp, ok := regMap["client_secret_expires_at"]; !ok || exp.(float64) != 0 {
+		t.Fatalf("expected client_secret_expires_at=0 in DCR response, got %+v", regMap)
+	}
+	cid := regMap["client_id"].(string)
+
+	// Invalid scope on /oauth/authorize must redirect with error=invalid_scope.
+	noRedir := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	badScopeResp, err := noRedir.Get(ts.URL + "/oauth/authorize?" + url.Values{
+		"response_type": {"code"},
+		"client_id":     {cid},
+		"redirect_uri":  {"http://127.0.0.1:8888/cb"},
+		"scope":         {"mcp:read admin:write"},
+	}.Encode())
+	if err != nil || badScopeResp.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 invalid_scope, got err=%v resp=%v", err, badScopeResp)
+	}
+	badScopeResp.Body.Close()
+	loc, _ := url.Parse(badScopeResp.Header.Get("Location"))
+	if loc.Query().Get("error") != "invalid_scope" {
+		t.Fatalf("expected error=invalid_scope, got %s", loc.RawQuery)
+	}
+
+	// Failed HTTP Basic auth on /oauth/token must set WWW-Authenticate: Basic.
+	tokReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/oauth/token", strings.NewReader("grant_type=authorization_code&code=bad"))
+	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokReq.SetBasicAuth(cid, "wrong-secret")
+	tokResp, err := http.DefaultClient.Do(tokReq)
+	if err != nil {
+		t.Fatalf("token request: %v", err)
+	}
+	tokResp.Body.Close()
+	if tokResp.StatusCode != http.StatusUnauthorized || !strings.HasPrefix(tokResp.Header.Get("WWW-Authenticate"), "Basic ") {
+		t.Fatalf("expected 401 with Basic WWW-Authenticate, got status=%d header=%q", tokResp.StatusCode, tokResp.Header.Get("WWW-Authenticate"))
+	}
+
+	// Persistence error during DCR must roll back in-memory client and return 500
+	// (using a directory path as stateFile fails deterministically even as root).
+	blockerDir := filepath.Join(dir, "not-a-regular-file")
+	if err := os.MkdirAll(blockerDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	srv.mu.Lock()
+	srv.stateFile = blockerDir
+	clientsBefore := len(srv.clients)
+	srv.mu.Unlock()
+
+	failRegResp, err := http.Post(ts.URL+"/oauth/register", "application/json", bytes.NewReader(regBody))
+	if err != nil {
+		t.Fatalf("fail register: %v", err)
+	}
+	failRegResp.Body.Close()
+	if failRegResp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on persist failure, got %d", failRegResp.StatusCode)
+	}
+	srv.mu.Lock()
+	clientsAfter := len(srv.clients)
+	srv.mu.Unlock()
+	if clientsAfter != clientsBefore {
+		t.Fatalf("expected rollback on persist failure: before=%d after=%d", clientsBefore, clientsAfter)
+	}
+}
