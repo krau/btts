@@ -151,11 +151,20 @@ func TestInitRespectsEnvOverridesWhenOmittedFromTOML(t *testing.T) {
 	t.Setenv("BTTS_MCP_AUDIT_LOG", "data/logs/env_audit.jsonl")
 	t.Setenv("BTTS_MCP_OAUTH_SIGNING_SECRET", "env-signing-sec")
 	t.Setenv("BTTS_MCP_OAUTH_PUBLIC_URL", "https://env.example.com")
+	t.Setenv("BTTS_MCP_OAUTH_ALLOWED_CHATS", "100, 200")
+	t.Setenv("BTTS_MCP_OAUTH_STATIC_REDIRECT_URIS", "https://a.example/cb,https://b.example/cb")
 
 	Init()
 	if !C.Api.EnableDocs || !C.MCP.Enable || C.MCP.Addr != "127.0.0.1:41234" ||
 		C.MCP.AuthToken != "env-master-tok" || C.MCP.AuditLog != "data/logs/env_audit.jsonl" ||
-		C.MCP.OAuth.SigningSecret != "env-signing-sec" || C.MCP.OAuth.PublicURL != "https://env.example.com" {
+		C.MCP.OAuth.SigningSecret != "env-signing-sec" || C.MCP.OAuth.PublicURL != "https://env.example.com" ||
+		C.MCP.OAuth.StateFile != "data/mcp_oauth_state.json" {
 		t.Fatalf("env overrides were not applied: api=%+v mcp=%+v", C.Api, C.MCP)
+	}
+	if !slices.Equal(C.MCP.OAuth.AllowedChats, []int64{100, 200}) {
+		t.Fatalf("BTTS_MCP_OAUTH_ALLOWED_CHATS decoded=%v, want [100 200]", C.MCP.OAuth.AllowedChats)
+	}
+	if !slices.Equal(C.MCP.OAuth.StaticRedirectURIs, []string{"https://a.example/cb", "https://b.example/cb"}) {
+		t.Fatalf("BTTS_MCP_OAUTH_STATIC_REDIRECT_URIS decoded=%v", C.MCP.OAuth.StaticRedirectURIs)
 	}
 }

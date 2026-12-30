@@ -1,10 +1,12 @@
 package config
 
 import (
+	"reflect"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/log"
+	"github.com/go-viper/mapstructure/v2"
 
 	"github.com/spf13/viper"
 )
@@ -243,7 +245,7 @@ func Init() {
 	viper.SetDefault("mcp.oauth.public_url", "")
 	viper.SetDefault("mcp.oauth.admin_password", "")
 	viper.SetDefault("mcp.oauth.signing_secret", "")
-	viper.SetDefault("mcp.oauth.state_file", "")
+	viper.SetDefault("mcp.oauth.state_file", "data/mcp_oauth_state.json")
 	viper.SetDefault("mcp.oauth.disable_dcr", false)
 	viper.SetDefault("mcp.oauth.allowed_chats", []int64{})
 	viper.SetDefault("mcp.oauth.allow_api_key_login", true)
@@ -270,13 +272,42 @@ func Init() {
 	if err := viper.ReadInConfig(); err != nil {
 		log.Fatalf("Error reading config file, %s", err)
 	}
-	if err := viper.Unmarshal(&C); err != nil {
+	if err := viper.Unmarshal(&C, viper.DecodeHook(mapstructure.ComposeDecodeHookFunc(
+		mapstructure.StringToTimeDurationHookFunc(),
+		trimmedStringToSliceHookFunc(),
+	))); err != nil {
 		log.Fatalf("Unable to decode into struct, %v", err)
 	}
 	if C.Api.Enable && C.Api.Key == "" {
 		log.Warn("API is enabled but API key is not set!\nThis should only be used for testing purposes!")
 	}
 	normalize()
+}
+
+// trimmedStringToSliceHookFunc splits comma-separated env strings into trimmed
+// slice items so values like BTTS_MCP_OAUTH_ALLOWED_CHATS="100, 200" decode cleanly.
+func trimmedStringToSliceHookFunc() mapstructure.DecodeHookFuncType {
+	return func(f reflect.Type, t reflect.Type, data any) (any, error) {
+		if f.Kind() != reflect.String || t.Kind() != reflect.Slice {
+			return data, nil
+		}
+		raw, ok := data.(string)
+		if !ok {
+			return data, nil
+		}
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return []string{}, nil
+		}
+		parts := strings.Split(raw, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out, nil
+	}
 }
 
 // normalize fills in defaults once so constructors do not repeat them.
