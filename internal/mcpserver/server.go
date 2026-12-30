@@ -193,6 +193,7 @@ type SearchMessagesOutput struct {
 	Count              int                `json:"count"`
 	EstimatedTotalHits int64              `json:"estimated_total_hits"`
 	SemanticHitCount   int64              `json:"semantic_hit_count,omitempty"`
+	EffectiveMode      string             `json:"effective_mode,omitempty"`
 	Offset             int64              `json:"offset"`
 	Limit              int64              `json:"limit"`
 	ProcessingTimeMs   int64              `json:"processing_time_ms,omitempty"`
@@ -496,12 +497,26 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 			auditChats = []int64{chatID}
 		}
 
-		searchReq, err := buildSearchRequest(in, chatID, chatIDs, allChats, deps.Searcher.Capabilities(), deps.Options)
+		caps := deps.Searcher.Capabilities()
+		searchReq, err := buildSearchRequest(in, chatID, chatIDs, allChats, caps, deps.Options)
 		if err != nil {
 			deps.Audit.Log(ctx, audit.Event{
 				Tool:       "search_messages",
 				ChatIDs:    auditChats,
 				Query:      in.Query,
+				DurationMS: time.Since(start).Milliseconds(),
+				Allowed:    false,
+				Error:      err.Error(),
+			})
+			return nil, SearchMessagesOutput{}, err
+		}
+
+		effectiveMode, modeNote, err := resolveEffectiveSearchMode(ctx, deps.Store, &searchReq, caps)
+		if err != nil {
+			deps.Audit.Log(ctx, audit.Event{
+				Tool:       "search_messages",
+				ChatIDs:    auditChats,
+				Query:      searchReq.Query,
 				DurationMS: time.Since(start).Milliseconds(),
 				Allowed:    false,
 				Error:      err.Error(),
@@ -568,17 +583,23 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 			Count:              len(hits),
 			EstimatedTotalHits: resp.EstimatedTotalHits,
 			SemanticHitCount:   resp.SemanticHitCount,
+			EffectiveMode:      effectiveMode,
 			Offset:             resp.Offset,
 			Limit:              resp.Limit,
 			ProcessingTimeMs:   resp.ProcessingTimeMs,
 			Hits:               hits,
 			Truncated:          truncated,
 		}
-		if len(hits) == 0 {
-			out.Note = "No matching messages found."
-		} else if len(hits) < len(resp.Hits) {
-			out.Note = "Additional hits omitted to stay within context budget; narrow your query or reduce limit."
+		var notes []string
+		if modeNote != "" {
+			notes = append(notes, modeNote)
 		}
+		if len(hits) == 0 {
+			notes = append(notes, "No matching messages found.")
+		} else if len(hits) < len(resp.Hits) {
+			notes = append(notes, "Additional hits omitted to stay within context budget; narrow your query or reduce limit.")
+		}
+		out.Note = strings.Join(notes, " ")
 
 		count := len(hits)
 		deps.Audit.Log(ctx, audit.Event{
@@ -807,6 +828,9 @@ func buildSearchRequest(in SearchMessagesInput, chatID int64, chatIDs []int64, a
 			return types.SearchRequest{}, errors.New("query is required with mode=media")
 		}
 	}
+	if query == "" && mode != "keyword" {
+		return types.SearchRequest{}, errors.New("query is required unless mode=keyword")
+	}
 
 	typeFilters := make([]types.MessageType, 0, len(in.Types))
 	for _, raw := range in.Types {
@@ -857,6 +881,83 @@ func buildSearchRequest(in SearchMessagesInput, chatID int64, chatIDs []int64, a
 		Limit:             int64(limit),
 		Offset:            int64(in.Offset),
 	}, nil
+}
+
+// resolveEffectiveSearchMode inspects per-chat enrichment settings for targeted chats so:
+//   - explicit mode=media targeting only keyword-only (NoEnrich) chats is rejected,
+//   - explicit mode=hybrid on keyword-only chats or a non-semantic engine downgrades to
+//     keyword search and returns a clear warning note,
+//   - default mode="" on keyword-only chats avoids unnecessary embedding calls.
+func resolveEffectiveSearchMode(ctx context.Context, store Store, req *types.SearchRequest, caps types.Capabilities) (effectiveMode string, note string, err error) {
+	if req.Mode == "keyword" || len(req.Tags) > 0 {
+		return "keyword", "", nil
+	}
+
+	var targetChats []*database.IndexChat
+	if store != nil {
+		switch {
+		case req.ChatID != 0:
+			if ch, gErr := store.GetIndexChat(ctx, req.ChatID); gErr == nil && ch != nil {
+				targetChats = []*database.IndexChat{ch}
+			}
+		case len(req.ChatIDs) > 0:
+			for _, id := range req.ChatIDs {
+				if ch, gErr := store.GetIndexChat(ctx, id); gErr == nil && ch != nil {
+					targetChats = append(targetChats, ch)
+				}
+			}
+		case req.AllChats:
+			if all, gErr := store.GetAllIndexChats(ctx); gErr == nil {
+				targetChats = all
+			}
+		}
+	}
+
+	var keywordOnlyIDs []int64
+	semanticCapable := 0
+	for _, ch := range targetChats {
+		if ch == nil {
+			continue
+		}
+		if caps.Semantic && !ch.NoEnrich {
+			semanticCapable++
+		} else {
+			keywordOnlyIDs = append(keywordOnlyIDs, ch.ChatID)
+		}
+	}
+	allKnownKeywordOnly := len(targetChats) > 0 && semanticCapable == 0
+
+	if req.Mode == "media" {
+		if allKnownKeywordOnly {
+			return "", "", fmt.Errorf("mode=media is not supported for keyword-only chat(s) %v (enrichment disabled)", keywordOnlyIDs)
+		}
+		if len(keywordOnlyIDs) > 0 {
+			return "media", fmt.Sprintf("Chat(s) %v have enrichment disabled and only support keyword search.", keywordOnlyIDs), nil
+		}
+		return "media", "", nil
+	}
+
+	// req.Mode is "" (default) or explicit "hybrid".
+	if !caps.Semantic {
+		explicitHybrid := req.Mode == "hybrid"
+		req.Mode = "keyword"
+		if explicitHybrid {
+			return "keyword", "mode=hybrid is not supported because semantic search is disabled; fell back to keyword search.", nil
+		}
+		return "keyword", "", nil
+	}
+	if allKnownKeywordOnly {
+		explicitHybrid := req.Mode == "hybrid"
+		req.Mode = "keyword"
+		if explicitHybrid {
+			return "keyword", fmt.Sprintf("mode=hybrid is not supported for keyword-only chat(s) %v (enrichment disabled); fell back to keyword search.", keywordOnlyIDs), nil
+		}
+		return "keyword", "", nil
+	}
+	if req.Mode == "hybrid" && len(keywordOnlyIDs) > 0 {
+		return "hybrid", fmt.Sprintf("Chat(s) %v have enrichment disabled and are searched in keyword mode only.", keywordOnlyIDs), nil
+	}
+	return "hybrid", "", nil
 }
 
 func validateTargetMessageIDs(ids []int) ([]int, error) {

@@ -987,6 +987,75 @@ func TestStaticTokenOAuthRevocationAndMasterBlockedOnScopedConsent(t *testing.T)
 	}
 }
 
+func TestSearchModeEmptyQueryAndKeywordOnlyChatHandling(t *testing.T) {
+	searcher, store := newTestFixtures()
+	srv := New(Dependencies{Searcher: searcher, Store: store})
+	ctx := WithPrincipal(context.Background(), Principal{ClientID: "master", Master: true})
+
+	ct, st := mcp.NewInMemoryTransports()
+	ss, _ := srv.Connect(ctx, st, nil)
+	defer ss.Close()
+	c := mcp.NewClient(&mcp.Implementation{Name: "t", Version: "1"}, nil)
+	sess, _ := c.Connect(ctx, ct, nil)
+	defer sess.Close()
+
+	// 1. mode="hybrid" + empty query must be rejected.
+	res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "search_messages",
+		Arguments: map[string]any{"chat_ids": []int64{100}, "mode": "hybrid", "query": ""},
+	})
+	if err != nil || !res.IsError {
+		t.Fatalf("expected mode=hybrid with empty query to fail: err=%v res=%+v", err, res)
+	}
+
+	// 2. default mode="" + empty query must be rejected.
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "search_messages",
+		Arguments: map[string]any{"chat_ids": []int64{100}, "query": "   "},
+	})
+	if err != nil || !res.IsError {
+		t.Fatalf("expected default mode with empty query to fail: err=%v res=%+v", err, res)
+	}
+
+	// 3. mode="keyword" + empty query must succeed.
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "search_messages",
+		Arguments: map[string]any{"chat_ids": []int64{200}, "mode": "keyword", "query": "", "sort": "newest"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("expected mode=keyword with empty query to succeed: err=%v res=%+v", err, res)
+	}
+	outKw := decodeStructured[SearchMessagesOutput](t, res)
+	if outKw.EffectiveMode != "keyword" {
+		t.Fatalf("effective_mode=%q, want keyword", outKw.EffectiveMode)
+	}
+
+	// 4. mode="hybrid" + non-empty query on keyword-only chat 200 (NoEnrich=true) downgrades to keyword with clear note.
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "search_messages",
+		Arguments: map[string]any{"chat_ids": []int64{200}, "mode": "hybrid", "query": "secret"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("expected mode=hybrid on keyword-only chat to downgrade cleanly: err=%v res=%+v", err, res)
+	}
+	if searcher.lastSearch.Mode != "keyword" {
+		t.Fatalf("expected downgraded engine request mode=keyword, got %q", searcher.lastSearch.Mode)
+	}
+	outDowngraded := decodeStructured[SearchMessagesOutput](t, res)
+	if outDowngraded.EffectiveMode != "keyword" || !strings.Contains(outDowngraded.Note, "mode=hybrid is not supported") {
+		t.Fatalf("expected effective_mode=keyword and unsupported note, got %+v", outDowngraded)
+	}
+
+	// 5. mode="media" + non-empty query on keyword-only chat 200 must be rejected.
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "search_messages",
+		Arguments: map[string]any{"chat_ids": []int64{200}, "mode": "media", "query": "cat"},
+	})
+	if err != nil || !res.IsError {
+		t.Fatalf("expected mode=media on keyword-only chat 200 to fail: err=%v res=%+v", err, res)
+	}
+}
+
 func performOAuthPKCELoginWithResource(t *testing.T, baseURL, secret, resource string) string {
 	t.Helper()
 	hc := &http.Client{
