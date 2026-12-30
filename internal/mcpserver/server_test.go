@@ -387,7 +387,7 @@ func TestReadOnlyToolsAndTwoStageLookup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	wantTools := []string{"get_documents", "get_index_info", "list_chats", "search_messages"}
+	wantTools := []string{"get_attachment", "get_documents", "get_index_info", "list_chats", "search_messages"}
 	var gotTools []string
 	for _, tool := range toolsRes.Tools {
 		gotTools = append(gotTools, tool.Name)
@@ -746,24 +746,24 @@ func TestBuildRuntimeFailClosedValidation(t *testing.T) {
 	cfg.MCP.Enable = true
 	cfg.Api.Enable = false
 	cfg.MCP.Addr = ""
-	if _, err := BuildRuntime(cfg, nil, newFakeStore(), "test"); err == nil {
+	if _, err := BuildRuntime(cfg, nil, newFakeStore(), nil, "test"); err == nil {
 		t.Fatal("expected error when api.enable=false and mcp.addr is empty")
 	}
 
 	cfg.MCP.Addr = "127.0.0.1:0"
 	cfg.MCP.AllowAPIKey = false
-	if _, err := BuildRuntime(cfg, nil, newFakeStore(), "test"); err == nil {
+	if _, err := BuildRuntime(cfg, nil, newFakeStore(), nil, "test"); err == nil {
 		t.Fatal("expected error when zero auth mechanisms are configured")
 	}
 
 	cfg.MCP.Tokens = []config.MCPTokenConfig{{Name: "bad", Token: "tok"}}
-	if _, err := BuildRuntime(cfg, nil, newFakeStore(), "test"); err == nil {
+	if _, err := BuildRuntime(cfg, nil, newFakeStore(), nil, "test"); err == nil {
 		t.Fatal("expected error for non-master static token with empty chat_ids")
 	}
 
 	// Whitespace in bearer tokens must be rejected at startup.
 	cfg.MCP.Tokens = []config.MCPTokenConfig{{Name: "ws", Token: "bad token", ChatIDs: []int64{100}}}
-	if _, err := BuildRuntime(cfg, nil, newFakeStore(), "test"); err == nil {
+	if _, err := BuildRuntime(cfg, nil, newFakeStore(), nil, "test"); err == nil {
 		t.Fatal("expected error for token containing whitespace")
 	}
 
@@ -772,7 +772,7 @@ func TestBuildRuntimeFailClosedValidation(t *testing.T) {
 	cfg.MCP.AuthToken = "valid-master"
 	cfg.MCP.OAuth.Enable = false
 	cfg.MCP.OAuth.AdminPassword = "leftover-password"
-	rt, err := BuildRuntime(cfg, nil, newFakeStore(), "test")
+	rt, err := BuildRuntime(cfg, nil, newFakeStore(), nil, "test")
 	if err != nil {
 		t.Fatalf("BuildRuntime: %v", err)
 	}

@@ -93,7 +93,7 @@ func run() error {
 		}()
 	}
 
-	mcpRuntime, err := mcpserver.BuildRuntime(config.C, searcher, mcpserver.DatabaseStore{}, Version)
+	mcpRuntime, err := mcpserver.BuildRuntime(config.C, searcher, mcpserver.DatabaseStore{}, mcpAttachmentLoader{}, Version)
 	if err != nil {
 		return fmt.Errorf("initialize mcp server: %w", err)
 	}

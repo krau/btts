@@ -51,6 +51,8 @@ type Options struct {
 	DefaultContextBefore int
 	DefaultContextAfter  int
 	MaxContextWindow     int
+	MaxImageBytes        int64
+	MaxTextBytes         int64
 	OCREnabled           bool
 }
 
@@ -88,16 +90,23 @@ func normalizeOptions(opts Options) Options {
 	if opts.DefaultContextAfter > opts.MaxContextWindow {
 		opts.DefaultContextAfter = opts.MaxContextWindow
 	}
+	if opts.MaxImageBytes <= 0 {
+		opts.MaxImageBytes = defaultMaxImageAttachmentBytes
+	}
+	if opts.MaxTextBytes <= 0 {
+		opts.MaxTextBytes = defaultMaxTextAttachmentBytes
+	}
 	return opts
 }
 
 // Dependencies groups components wired into the read-only BTTS MCP server.
 type Dependencies struct {
-	Searcher engine.Searcher
-	Store    Store
-	Audit    *audit.Logger
-	Version  string
-	Options  Options
+	Searcher    engine.Searcher
+	Store       Store
+	Attachments AttachmentLoader
+	Audit       *audit.Logger
+	Version     string
+	Options     Options
 }
 
 type ListChatsInput struct{}
@@ -256,6 +265,7 @@ func New(deps Dependencies) *mcp.Server {
 	}, nil)
 
 	registerTools(s, deps)
+	registerAttachmentTool(s, deps)
 	return s
 }
 

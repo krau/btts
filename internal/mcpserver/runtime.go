@@ -74,7 +74,7 @@ func (r *Runtime) RegisterRoutes(mux *http.ServeMux) {
 
 // BuildRuntime constructs a fail-closed MCP runtime from application config.
 // Returns (nil, nil) when cfg.MCP.Enable is false.
-func BuildRuntime(cfg config.AppConfig, searcher engine.Searcher, store Store, version string) (*Runtime, error) {
+func BuildRuntime(cfg config.AppConfig, searcher engine.Searcher, store Store, attachments AttachmentLoader, version string) (*Runtime, error) {
 	if !cfg.MCP.Enable {
 		return nil, nil
 	}
@@ -147,10 +147,11 @@ func BuildRuntime(cfg config.AppConfig, searcher engine.Searcher, store Store, v
 	}
 
 	srv := New(Dependencies{
-		Searcher: searcher,
-		Store:    store,
-		Audit:    auditLogger,
-		Version:  version,
+		Searcher:    searcher,
+		Store:       store,
+		Attachments: attachments,
+		Audit:       auditLogger,
+		Version:     version,
 		Options: Options{
 			DefaultSearchLimit:   cfg.MCP.DefaultSearchLimit,
 			MaxSearchLimit:       cfg.MCP.MaxSearchLimit,
