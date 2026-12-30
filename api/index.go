@@ -24,7 +24,7 @@ import (
 //	@Failure		500	{object}	map[string]string									"服务器内部错误"
 //	@Router			/indexed [get]
 func GetIndexed(c fiber.Ctx) error {
-	chats, err := database.GetAllIndexChats(c.RequestCtx())
+	chats, err := database.GetAllIndexChats(c.Context())
 	if err != nil {
 		return &fiber.Error{Code: fiber.StatusInternalServerError, Message: err.Error()}
 	}
@@ -81,7 +81,7 @@ func GetIndexInfo(c fiber.Ctx) error {
 	if err := ensureChatAllowed(c, int64(chatID)); err != nil {
 		return err
 	}
-	indexChat, err := database.GetIndexChat(c.RequestCtx(), int64(chatID))
+	indexChat, err := database.GetIndexChat(c.Context(), int64(chatID))
 	if err != nil {
 		code := fiber.StatusInternalServerError
 		msg := err.Error()
@@ -129,10 +129,10 @@ func FetchMessages(c fiber.Ctx) error {
 	if err := c.Bind().Body(request); err != nil {
 		return &fiber.Error{Code: fiber.StatusBadRequest, Message: "Invalid request body"}
 	}
-	if err := validate.StructCtx(c.RequestCtx(), request); err != nil {
+	if err := validate.StructCtx(c.Context(), request); err != nil {
 		return &fiber.Error{Code: fiber.StatusBadRequest, Message: "Validation failed: " + err.Error()}
 	}
-	docs, err := engine.GetEngine().GetDocuments(c.RequestCtx(), int64(chatID), request.IDs)
+	docs, err := engine.GetEngine().GetDocuments(c.Context(), int64(chatID), request.IDs)
 	if err != nil {
 		return &fiber.Error{Code: fiber.StatusInternalServerError, Message: "Failed to fetch messages: " + err.Error()}
 	}

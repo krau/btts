@@ -33,10 +33,10 @@ func ReplyMessage(c fiber.Ctx) error {
 	if err := c.Bind().Body(&req); err != nil {
 		return &fiber.Error{Code: fiber.StatusBadRequest, Message: "Invalid request body"}
 	}
-	if err := validate.StructCtx(c.RequestCtx(), &req); err != nil {
+	if err := validate.StructCtx(c.Context(), &req); err != nil {
 		return &fiber.Error{Code: fiber.StatusBadRequest, Message: "Validation failed: " + err.Error()}
 	}
-	msg, err := userclient.GetUserClient().ReplyMessage(c.RequestCtx(), req.ChatID, req.MessageID, req.Text)
+	msg, err := userclient.GetUserClient().ReplyMessage(c.Context(), req.ChatID, req.MessageID, req.Text)
 	if err != nil {
 		return &fiber.Error{Code: fiber.StatusInternalServerError, Message: err.Error()}
 	}
@@ -70,10 +70,10 @@ func ForwardMessages(c fiber.Ctx) error {
 	if err := c.Bind().Body(&req); err != nil {
 		return &fiber.Error{Code: fiber.StatusBadRequest, Message: "Invalid request body"}
 	}
-	if err := validate.StructCtx(c.RequestCtx(), &req); err != nil {
+	if err := validate.StructCtx(c.Context(), &req); err != nil {
 		return &fiber.Error{Code: fiber.StatusBadRequest, Message: "Validation failed: " + err.Error()}
 	}
-	if err := userclient.GetUserClient().ForwardMessages(c.RequestCtx(), req.FromChatID, req.ToChatID, req.MessageIDs); err != nil {
+	if err := userclient.GetUserClient().ForwardMessages(c.Context(), req.FromChatID, req.ToChatID, req.MessageIDs); err != nil {
 		return &fiber.Error{Code: fiber.StatusInternalServerError, Message: err.Error()}
 	}
 	return c.JSON(fiber.Map{
@@ -102,7 +102,7 @@ func StreamFile(c fiber.Ctx) error {
 	if chatID <= 0 || messageID <= 0 {
 		return &fiber.Error{Code: fiber.StatusBadRequest, Message: "Invalid chat_id or message_id"}
 	}
-	file, err := service.GetTGFileReader(c.RequestCtx(), int64(chatID), messageID)
+	file, err := service.GetTGFileReader(c.Context(), int64(chatID), messageID)
 	if err != nil {
 		return &fiber.Error{Code: fiber.StatusInternalServerError, Message: err.Error()}
 	}
@@ -165,7 +165,7 @@ func CallClientExtension(c fiber.Ctx) error {
 	if err := c.Bind().Body(&input); err != nil {
 		return &fiber.Error{Code: fiber.StatusBadRequest, Message: "Invalid request body"}
 	}
-	result, err := userclient.GetUserClient().CallExtenApi(c.RequestCtx(), exten, input)
+	result, err := userclient.GetUserClient().CallExtenApi(c.Context(), exten, input)
 	if err != nil {
 		return &fiber.Error{Code: fiber.StatusInternalServerError, Message: err.Error()}
 	}

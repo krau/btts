@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/charmbracelet/log"
 	"github.com/go-playground/validator/v10"
 	swagger "github.com/gofiber/contrib/v3/swaggo"
 	"github.com/gofiber/fiber/v3"
@@ -49,7 +51,7 @@ func validateApiKey(ctx fiber.Ctx, key string) (bool, error) {
 	}
 	// 再尝试匹配子 API key（按哈希查询）
 	hexHash := hex.EncodeToString(inputHash)
-	apiKey, err := database.GetApiKeyByHash(ctx.RequestCtx(), hexHash)
+	apiKey, err := database.GetApiKeyByHash(ctx.Context(), hexHash)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return false, keyauth.ErrMissingOrMalformedAPIKey
@@ -61,6 +63,13 @@ func validateApiKey(ctx fiber.Ctx, key string) (bool, error) {
 	ctx.Locals("api_key_chats", apiKey.ChatIDs())
 	return true, nil
 }
+
+const internalReqCtxHeader = "X-BTTS-Internal-Req-Ctx"
+
+var (
+	reqCtxSeq  atomic.Uint64
+	reqCtxPool sync.Map
+)
 
 // NewApp builds the configured Fiber application for BTTS HTTP API and Web UI.
 func NewApp() *fiber.App {
@@ -76,6 +85,19 @@ func NewApp() *fiber.App {
 			EnableIPValidation: true,
 		},
 	)
+	// Restore the net/http request context when served through ServeWithMux so
+	// Fiber handlers calling c.Context() observe client disconnects and shutdowns.
+	app.Use(func(c fiber.Ctx) error {
+		if id := c.Get(internalReqCtxHeader); id != "" {
+			c.Request().Header.Del(internalReqCtxHeader)
+			if v, ok := reqCtxPool.LoadAndDelete(id); ok {
+				if httpCtx, ok := v.(context.Context); ok {
+					c.SetContext(httpCtx)
+				}
+			}
+		}
+		return c.Next()
+	})
 	loggerCfg := logger.ConfigDefault
 	loggerCfg.Format = "${time} | ${status} | ${latency} | ${ip} | ${method} | ${path} | ${queryParams} | ${error}\n"
 	app.Use(logger.New(loggerCfg))
@@ -173,14 +195,38 @@ func Serve(addr string) {
 	}()
 }
 
-// ServeWithMux serves native net/http routes (such as MCP Streamable HTTP and OAuth 2.1)
-// alongside the Fiber API/Web UI on the same listener.
-func ServeWithMux(ctx context.Context, addr string, register func(mux *http.ServeMux)) error {
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return fmt.Errorf("listen http server on %s: %w", addr, err)
+// HTTPServer wraps a running net/http.Server with deterministic drain-before-close shutdown.
+type HTTPServer struct {
+	srv        *http.Server
+	cancelBase context.CancelFunc
+	done       chan struct{}
+	errCh      chan error
+	once       sync.Once
+	shutErr    error
+}
+
+// Err returns a channel that receives a non-nil error if Serve exits unexpectedly.
+func (s *HTTPServer) Err() <-chan error {
+	return s.errCh
+}
+
+// Shutdown cancels long-lived stream contexts, drains in-flight requests,
+// and waits for Serve to exit before returning.
+func (s *HTTPServer) Shutdown(ctx context.Context) error {
+	if s == nil {
+		return nil
 	}
-	app := NewApp()
+	s.once.Do(func() {
+		s.cancelBase()
+		s.shutErr = s.srv.Shutdown(ctx)
+		<-s.done
+	})
+	return s.shutErr
+}
+
+// NewMuxHandler builds a net/http handler combining registered native routes (such as MCP/OAuth)
+// with the Fiber API/Web UI while propagating net/http request cancellation into Fiber.
+func NewMuxHandler(app *fiber.App, register func(mux *http.ServeMux)) http.Handler {
 	mux := http.NewServeMux()
 	if register != nil {
 		register(mux)
@@ -193,11 +239,30 @@ func ServeWithMux(ctx context.Context, addr string, register func(mux *http.Serv
 	mux.HandleFunc("HEAD /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	mux.Handle("/", adaptor.FiberApp(app))
+	fiberHandler := adaptor.FiberApp(app)
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := strconv.FormatUint(reqCtxSeq.Add(1), 36)
+		reqCtxPool.Store(id, r.Context())
+		defer reqCtxPool.Delete(id)
+		cp := r.Clone(r.Context())
+		cp.Header.Set(internalReqCtxHeader, id)
+		fiberHandler.ServeHTTP(w, cp)
+	}))
+	return mux
+}
+
+// ServeWithMux serves native net/http routes (such as MCP Streamable HTTP and OAuth 2.1)
+// alongside the Fiber API/Web UI on the same listener and returns an awaitable shutdown handle.
+func ServeWithMux(addr string, register func(mux *http.ServeMux)) (*HTTPServer, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("listen http server on %s: %w", addr, err)
+	}
+	handler := NewMuxHandler(NewApp(), register)
 
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	httpSrv := &http.Server{
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 15 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -206,18 +271,18 @@ func ServeWithMux(ctx context.Context, addr string, register func(mux *http.Serv
 		},
 	}
 
+	h := &HTTPServer{
+		srv:        httpSrv,
+		cancelBase: cancelBase,
+		done:       make(chan struct{}),
+		errCh:      make(chan error, 1),
+	}
 	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutdownCtx)
-		cancelBase()
-	}()
-
-	go func() {
+		defer close(h.done)
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.FromContext(ctx).Errorf("HTTP server exited with error: %v", err)
+			h.errCh <- err
 		}
+		close(h.errCh)
 	}()
-	return nil
+	return h, nil
 }

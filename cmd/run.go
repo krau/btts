@@ -110,11 +110,17 @@ func run() error {
 		}
 	}
 
+	var httpShutdown func(context.Context) error
+	var httpErrCh <-chan error
+
 	switch {
 	case config.C.Api.Enable && mcpRuntime != nil && strings.TrimSpace(config.C.MCP.Addr) == "":
-		if err := api.ServeWithMux(ctx, config.C.Api.Addr, mcpRuntime.RegisterRoutes); err != nil {
+		srv, err := api.ServeWithMux(config.C.Api.Addr, mcpRuntime.RegisterRoutes)
+		if err != nil {
 			return fmt.Errorf("start API+MCP server: %w", err)
 		}
+		httpShutdown = srv.Shutdown
+		httpErrCh = srv.Err()
 		log.Infof("API + MCP server started at %s (mcp=/mcp, auth=%s, docs=%t)", config.C.Api.Addr, mcpRuntime.AuthSummary(), config.C.Api.EnableDocs)
 	default:
 		if config.C.Api.Enable {
@@ -122,11 +128,44 @@ func run() error {
 			log.Infof("API server started at %s (docs=%t)", config.C.Api.Addr, config.C.Api.EnableDocs)
 		}
 		if mcpRuntime != nil {
-			if err := mcpRuntime.ServeStandalone(ctx, config.C.MCP.Addr); err != nil {
+			srv, err := mcpRuntime.ServeStandalone(config.C.MCP.Addr)
+			if err != nil {
 				return fmt.Errorf("start MCP server: %w", err)
 			}
+			httpShutdown = srv.Shutdown
+			httpErrCh = srv.Err()
 			log.Infof("MCP server started at %s (endpoint=/mcp, auth=%s)", config.C.MCP.Addr, mcpRuntime.AuthSummary())
 		}
 	}
-	return bot.Start(ctx)
+
+	// LIFO defer order: drain and stop the HTTP server completely BEFORE mcpRuntime.Close()
+	// closes the audit log file.
+	if httpShutdown != nil {
+		defer func() {
+			shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancelShutdown()
+			if err := httpShutdown(shutdownCtx); err != nil {
+				logger.Errorf("Failed to shut down HTTP server cleanly: %v", err)
+			}
+		}()
+	}
+
+	serveErrCh := make(chan error, 1)
+	if httpErrCh != nil {
+		go func() {
+			if err, ok := <-httpErrCh; ok && err != nil {
+				serveErrCh <- fmt.Errorf("http server failed: %w", err)
+				logger.Errorf("HTTP server exited unexpectedly: %v", err)
+				cancel()
+			}
+		}()
+	}
+
+	err = bot.Start(ctx)
+	select {
+	case sErr := <-serveErrCh:
+		return sErr
+	default:
+		return err
+	}
 }

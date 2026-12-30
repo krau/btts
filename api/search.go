@@ -88,7 +88,7 @@ func searchByImage(c fiber.Ctx, req types.SearchRequest, image string) error {
 	if err != nil {
 		return &fiber.Error{Code: fiber.StatusBadRequest, Message: "Invalid image base64"}
 	}
-	results, err := searcher.SearchImage(c.RequestCtx(), req, data)
+	results, err := searcher.SearchImage(c.Context(), req, data)
 	if err != nil {
 		return &fiber.Error{Code: fiber.StatusInternalServerError, Message: err.Error()}
 	}
@@ -110,7 +110,7 @@ func searchByAudio(c fiber.Ctx, req types.SearchRequest, audio string) error {
 	if err != nil {
 		return &fiber.Error{Code: fiber.StatusBadRequest, Message: "Invalid audio base64"}
 	}
-	results, err := searcher.SearchAudio(c.RequestCtx(), req, data)
+	results, err := searcher.SearchAudio(c.Context(), req, data)
 	if err != nil {
 		return &fiber.Error{Code: fiber.StatusInternalServerError, Message: err.Error()}
 	}
@@ -200,7 +200,7 @@ func SearchOnChatByGet(c fiber.Ctx) error {
 	if err := validateSearchRequest(req, searcher.Capabilities(), false); err != nil {
 		return &fiber.Error{Code: fiber.StatusBadRequest, Message: err.Error()}
 	}
-	results, err := searcher.Search(c.RequestCtx(), req)
+	results, err := searcher.Search(c.Context(), req)
 	if err != nil {
 		return &fiber.Error{Code: fiber.StatusInternalServerError, Message: err.Error()}
 	}
@@ -235,7 +235,7 @@ func SearchOnChatByPost(c fiber.Ctx) error {
 	if err := c.Bind().Body(request); err != nil {
 		return &fiber.Error{Code: fiber.StatusBadRequest, Message: "Invalid request body"}
 	}
-	if err := validate.StructCtx(c.RequestCtx(), request); err != nil {
+	if err := validate.StructCtx(c.Context(), request); err != nil {
 		return &fiber.Error{Code: fiber.StatusBadRequest, Message: "Validation failed: " + err.Error()}
 	}
 
@@ -273,7 +273,7 @@ func SearchOnChatByPost(c fiber.Ctx) error {
 	if request.Audio != "" {
 		return searchByAudio(c, req, request.Audio)
 	}
-	results, err := searcher.Search(c.RequestCtx(), req)
+	results, err := searcher.Search(c.Context(), req)
 	if err != nil {
 		return &fiber.Error{Code: fiber.StatusInternalServerError, Message: err.Error()}
 	}
@@ -300,7 +300,7 @@ func SearchOnMultiChatByPost(c fiber.Ctx) error {
 	if err := c.Bind().Body(request); err != nil {
 		return &fiber.Error{Code: fiber.StatusBadRequest, Message: "Invalid request body"}
 	}
-	if err := validate.StructCtx(c.RequestCtx(), request); err != nil {
+	if err := validate.StructCtx(c.Context(), request); err != nil {
 		return &fiber.Error{Code: fiber.StatusBadRequest, Message: "Validation failed: " + err.Error()}
 	}
 
@@ -344,7 +344,7 @@ func SearchOnMultiChatByPost(c fiber.Ctx) error {
 	if request.Audio != "" {
 		return searchByAudio(c, req, request.Audio)
 	}
-	results, err := searcher.Search(c.RequestCtx(), req)
+	results, err := searcher.Search(c.Context(), req)
 	if err != nil {
 		return &fiber.Error{Code: fiber.StatusInternalServerError, Message: err.Error()}
 	}

@@ -1,10 +1,13 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/gofiber/fiber/v3"
 	"github.com/krau/btts/config"
 )
 
@@ -47,5 +50,44 @@ func TestSwaggerDocsGatedByConfigAndMasterAuth(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 for master /docs/index.html, got %d", resp.StatusCode)
+	}
+}
+
+func TestNewMuxHandlerPropagatesRequestCancellationToFiber(t *testing.T) {
+	old := config.C
+	t.Cleanup(func() { config.C = old })
+	config.C.Api.Key = ""
+
+	app := NewApp()
+	canceled := make(chan bool, 1)
+	started := make(chan struct{})
+	app.Get("/test-cancel", func(c fiber.Ctx) error {
+		close(started)
+		select {
+		case <-c.Context().Done():
+			canceled <- true
+		case <-time.After(2 * time.Second):
+			canceled <- false
+		}
+		return c.SendStatus(http.StatusOK)
+	})
+
+	ts := httptest.NewServer(NewMuxHandler(app, nil))
+	defer ts.Close()
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, ts.URL+"/test-cancel", nil)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+
+	<-started
+	cancel()
+
+	if !<-canceled {
+		t.Fatal("Fiber handler c.Context() did not observe net/http request cancellation")
 	}
 }
