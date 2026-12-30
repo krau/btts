@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +20,7 @@ import (
 	swagger "github.com/gofiber/contrib/v3/swaggo"
 	"github.com/gofiber/fiber/v3"
 	_ "github.com/krau/btts/api/docs"
+	"github.com/krau/btts/internal/oauth"
 	"github.com/krau/btts/webembed"
 
 	"github.com/gofiber/fiber/v3/extractors"
@@ -33,6 +36,7 @@ import (
 
 var storedKeyHash []byte
 var validate = validator.New()
+var lookupApiKeyByHash = database.GetApiKeyByHash
 
 func validateApiKey(ctx fiber.Ctx, key string) (bool, error) {
 	// 未配置主 API key 时，保持原有行为：不要求鉴权
@@ -51,7 +55,7 @@ func validateApiKey(ctx fiber.Ctx, key string) (bool, error) {
 	}
 	// 再尝试匹配子 API key（按哈希查询）
 	hexHash := hex.EncodeToString(inputHash)
-	apiKey, err := database.GetApiKeyByHash(ctx.Context(), hexHash)
+	apiKey, err := lookupApiKeyByHash(ctx.Context(), hexHash)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return false, keyauth.ErrMissingOrMalformedAPIKey
@@ -70,6 +74,64 @@ var (
 	reqCtxSeq  atomic.Uint64
 	reqCtxPool sync.Map
 )
+
+func apiClientIP(c fiber.Ctx) string {
+	if c.IsProxyTrusted() {
+		if ip := parseValidIP(c.Get("CF-Connecting-IP")); ip != "" {
+			return ip
+		}
+		if xff := c.Get(fiber.HeaderXForwardedFor); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if ip := parseValidIP(parts[i]); ip != "" {
+					return ip
+				}
+			}
+		}
+	}
+	return c.RequestCtx().RemoteIP().String()
+}
+
+func parseValidIP(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return ""
+	}
+	return addr.Unmap().String()
+}
+
+// rateLimitedKeyAuth wraps Fiber keyauth with a pre-verification per-IP failure limiter
+// (IPv6 /64 normalized) so exhausted callers are rejected with 429 before any key check.
+func rateLimitedKeyAuth(limiter *oauth.IPRateLimiter, cfg keyauth.Config) fiber.Handler {
+	origNext := cfg.Next
+	cfg.ErrorHandler = func(c fiber.Ctx, err error) error {
+		clientIP := apiClientIP(c)
+		if allowed, retryAfter := limiter.Allow(clientIP); !allowed {
+			c.Set(fiber.HeaderRetryAfter, strconv.Itoa(oauth.RetryAfterSeconds(retryAfter)))
+			return &fiber.Error{Code: fiber.StatusTooManyRequests, Message: "Too many failed authentication attempts"}
+		}
+		if errors.Is(err, keyauth.ErrMissingOrMalformedAPIKey) {
+			return &fiber.Error{Code: fiber.StatusUnauthorized, Message: err.Error()}
+		}
+		return err
+	}
+	authMiddleware := keyauth.New(cfg)
+	return func(c fiber.Ctx) error {
+		if origNext != nil && origNext(c) {
+			return c.Next()
+		}
+		clientIP := apiClientIP(c)
+		if limited, retryAfter := limiter.IsLimited(clientIP); limited {
+			c.Set(fiber.HeaderRetryAfter, strconv.Itoa(oauth.RetryAfterSeconds(retryAfter)))
+			return &fiber.Error{Code: fiber.StatusTooManyRequests, Message: "Too many failed authentication attempts"}
+		}
+		return authMiddleware(c)
+	}
+}
 
 // NewApp builds the configured Fiber application for BTTS HTTP API and Web UI.
 func NewApp() *fiber.App {
@@ -110,10 +172,12 @@ func NewApp() *fiber.App {
 		storedKeyHash = nil
 	}
 
+	authFailLimiter := oauth.NewIPRateLimiter(20, 20.0/60.0)
+
 	if config.C.Api.EnableDocs {
 		docsGroup := app.Group("/docs")
 		if config.C.Api.Key != "" {
-			docsGroup.Use(keyauth.New(keyauth.Config{
+			docsGroup.Use(rateLimitedKeyAuth(authFailLimiter, keyauth.Config{
 				Validator: validateApiKey,
 			}))
 			docsGroup.Use(func(c fiber.Ctx) error {
@@ -128,7 +192,7 @@ func NewApp() *fiber.App {
 
 	rg := app.Group("/api")
 	if config.C.Api.Key != "" {
-		rg.Use(keyauth.New(keyauth.Config{
+		rg.Use(rateLimitedKeyAuth(authFailLimiter, keyauth.Config{
 			Validator: validateApiKey,
 			Next: func(c fiber.Ctx) bool {
 				return c.Path() == "/api/client/filestream"
@@ -143,7 +207,7 @@ func NewApp() *fiber.App {
 	rg.Post("/index/:chat_id<int>/msgs/fetch", FetchMessages)
 	rg.Post("/client/reply", ReplyMessage)
 	rg.Post("/client/forward", ForwardMessages)
-	rg.Use("/client/filestream", keyauth.New(keyauth.Config{
+	rg.Use("/client/filestream", rateLimitedKeyAuth(authFailLimiter, keyauth.Config{
 		Validator: func(c fiber.Ctx, s string) (bool, error) {
 			if config.C.Api.Key == "" {
 				return true, nil
