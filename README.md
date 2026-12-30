@@ -262,6 +262,49 @@ threshold = 0.8
 enable = false
 addr = "127.0.0.1:39415"
 key = "change-me"
+# 默认关闭 Swagger (/docs/*)；开启且配置 api.key 时仅主 API Key 可访问
+enable_docs = false
+
+# ===== MCP 只读入口（可选） =====
+[mcp]
+enable = false
+# 留空且 api.enable = true 时复用 api.addr（挂载在 /mcp）；也可填独立监听地址
+addr = ""
+# 可选独立主 Bearer Token；默认也允许复用 api.key 和 /addapikey 子 API Key（按 chat_id 隔离）
+auth_token = ""
+allow_api_key = true
+trust_proxy_headers = false
+stateless = false
+# 反向代理到 loopback 监听地址时（如 cloudflared）需设为 true
+disable_localhost_protection = false
+# 结构化 JSON 审计日志路径，留空输出到 stderr
+audit_log = "data/logs/mcp_audit.jsonl"
+default_search_limit = 10
+max_search_limit = 50
+snippet_max_runes = 240
+default_context_before = 2
+default_context_after = 2
+max_context_window = 10
+
+# 可选静态受限凭证（按 chat_ids 限制可见会话）
+# [[mcp.tokens]]
+# name = "group-reader"
+# token = "change-me-scoped"
+# chat_ids = [100123456]
+
+# 可选 OAuth 2.1（RFC 9728 / 8414 / 7591 + PKCE + Refresh Rotation）
+[mcp.oauth]
+enable = false
+public_url = ""
+# 留空时默认回退到 mcp.auth_token 或 api.key
+admin_password = ""
+signing_secret = ""
+state_file = "data/mcp_oauth_state.json"
+disable_dcr = false
+# 允许在 OAuth 授权页直接输入 /addapikey 子 Key 或 [[mcp.tokens]] 颁发受限会话
+allow_api_key_login = true
+# allowed_chats = []
+refresh_rotation_leeway = "3m"
 
 # ===== 文件缓存（可选） =====
 [file_cache]
