@@ -1,0 +1,363 @@
+package oauth
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/krau/btts/internal/audit"
+)
+
+func pkcePair(verifier string) (string, string) {
+	sum := sha256.Sum256([]byte(verifier))
+	return verifier, base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func runOAuthFlow(t *testing.T, ts *httptest.Server, password string, redirectURI string, resource string) (clientID string, tok tokenResponse) {
+	t.Helper()
+	if resource == "" {
+		resource = ts.URL + "/mcp"
+	}
+	httpClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. Dynamic Client Registration (RFC 7591).
+	regBody, _ := json.Marshal(map[string]any{
+		"client_name":                "Test MCP Client",
+		"redirect_uris":              []string{redirectURI},
+		"token_endpoint_auth_method": "none",
+	})
+	resp, err := httpClient.Post(ts.URL+"/oauth/register", "application/json", bytes.NewReader(regBody))
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register status=%d, want 201", resp.StatusCode)
+	}
+	var reg registerResponse
+	if err := json.NewDecoder(resp.Body).Decode(&reg); err != nil {
+		t.Fatalf("decode register: %v", err)
+	}
+
+	// 2. Authorization GET (fetches CSRF cookie).
+	verifier, challenge := pkcePair("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	authQ := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {reg.ClientID},
+		"redirect_uri":          {redirectURI},
+		"state":                 {"xyz123"},
+		"scope":                 {DefaultScope},
+		"resource":              {resource},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}
+	getResp, err := httpClient.Get(ts.URL + "/oauth/authorize?" + authQ.Encode())
+	if err != nil {
+		t.Fatalf("authorize GET: %v", err)
+	}
+	defer getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("authorize GET status=%d, want 200", getResp.StatusCode)
+	}
+	if getResp.Header.Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("missing X-Frame-Options DENY")
+	}
+	var csrfCookie *http.Cookie
+	for _, c := range getResp.Cookies() {
+		if c.Name == csrfCookieName {
+			csrfCookie = c
+		}
+	}
+	if csrfCookie == nil || csrfCookie.Value == "" {
+		t.Fatal("missing CSRF cookie")
+	}
+
+	// 3. Authorization POST (approve with password/key).
+	form := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {reg.ClientID},
+		"redirect_uri":          {redirectURI},
+		"state":                 {"xyz123"},
+		"scope":                 {DefaultScope},
+		"resource":              {resource},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"csrf_token":            {csrfCookie.Value},
+		"password":              {password},
+		"decision":              {"approve"},
+	}
+	postReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/oauth/authorize", strings.NewReader(form.Encode()))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.AddCookie(csrfCookie)
+	postResp, err := httpClient.Do(postReq)
+	if err != nil {
+		t.Fatalf("authorize POST: %v", err)
+	}
+	defer postResp.Body.Close()
+	if postResp.StatusCode != http.StatusFound {
+		t.Fatalf("authorize POST status=%d, want 302", postResp.StatusCode)
+	}
+	loc, err := url.Parse(postResp.Header.Get("Location"))
+	if err != nil {
+		t.Fatalf("parse redirect: %v", err)
+	}
+	code := loc.Query().Get("code")
+	if code == "" || loc.Query().Get("state") != "xyz123" || loc.Query().Get("iss") == "" {
+		t.Fatalf("unexpected callback params: %s", loc.RawQuery)
+	}
+
+	// 4. Token exchange with PKCE verifier.
+	tokForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {reg.ClientID},
+		"code":          {code},
+		"redirect_uri":  {redirectURI},
+		"code_verifier": {verifier},
+		"resource":      {resource},
+	}
+	tokResp, err := httpClient.PostForm(ts.URL+"/oauth/token", tokForm)
+	if err != nil {
+		t.Fatalf("token exchange: %v", err)
+	}
+	defer tokResp.Body.Close()
+	if tokResp.StatusCode != http.StatusOK {
+		t.Fatalf("token status=%d, want 200", tokResp.StatusCode)
+	}
+	if err := json.NewDecoder(tokResp.Body).Decode(&tok); err != nil {
+		t.Fatalf("decode token: %v", err)
+	}
+	return reg.ClientID, tok
+}
+
+func TestOAuthDiscoveryAndScopedFlow(t *testing.T) {
+	var auditBuf bytes.Buffer
+	scopedChats := []int64{1001, 1002}
+	keyAlive := true
+
+	srv, err := New(Config{
+		AdminPassword: "admin-super-secret",
+		SigningSecret: "signing-secret-for-tests",
+		CredentialVerifier: func(_ context.Context, secret string) (Grant, bool) {
+			if secret == "scoped-sub-key" && keyAlive {
+				return Grant{
+					Subject:        "apikey:42:group-reader",
+					Master:         false,
+					APIKeyID:       42,
+					AllowedChatIDs: scopedChats,
+				}, true
+			}
+			return Grant{}, false
+		},
+		RefreshGrantResolver: func(_ context.Context, g Grant) (Grant, bool) {
+			if g.APIKeyID == 42 {
+				if !keyAlive {
+					return Grant{}, false
+				}
+				g.AllowedChatIDs = scopedChats
+				return g, true
+			}
+			return g, true
+		},
+		RefreshRotationLeeway: 2 * time.Minute,
+		Audit:                 audit.New(&auditBuf),
+	})
+	if err != nil {
+		t.Fatalf("oauth.New: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// Verify RFC 9728 metadata.
+	resp, err := http.Get(ts.URL + "/.well-known/oauth-protected-resource/mcp")
+	if err != nil {
+		t.Fatalf("protected resource metadata: %v", err)
+	}
+	var prm protectedResourceMetadata
+	if err := json.NewDecoder(resp.Body).Decode(&prm); err != nil {
+		t.Fatalf("decode prm: %v", err)
+	}
+	resp.Body.Close()
+	if prm.Resource != ts.URL+"/mcp" || len(prm.AuthorizationServers) != 1 || prm.AuthorizationServers[0] != ts.URL {
+		t.Fatalf("unexpected RFC 9728 metadata: %+v", prm)
+	}
+
+	// Verify RFC 8414 metadata.
+	resp, err = http.Get(ts.URL + "/.well-known/oauth-authorization-server")
+	if err != nil {
+		t.Fatalf("auth server metadata: %v", err)
+	}
+	var asm authServerMetadata
+	if err := json.NewDecoder(resp.Body).Decode(&asm); err != nil {
+		t.Fatalf("decode asm: %v", err)
+	}
+	resp.Body.Close()
+	if asm.Issuer != ts.URL || asm.AuthorizationEndpoint != ts.URL+"/oauth/authorize" || asm.TokenEndpoint != ts.URL+"/oauth/token" || asm.RegistrationEndpoint != ts.URL+"/oauth/register" {
+		t.Fatalf("unexpected RFC 8414 metadata: %+v", asm)
+	}
+
+	// Run full flow using scoped sub-API key.
+	clientID, tok := runOAuthFlow(t, ts, "scoped-sub-key", "http://127.0.0.1:9999/cb", "")
+	req := httptest.NewRequest(http.MethodPost, ts.URL+"/mcp", nil)
+	vt, ok := srv.VerifyAccessTokenForRequest(req, tok.AccessToken)
+	if !ok {
+		t.Fatal("expected valid OAuth access token")
+	}
+	if vt.ClientID != clientID || vt.Grant.Master || vt.Grant.APIKeyID != 42 || !slices.Equal(vt.Grant.AllowedChatIDs, []int64{1001, 1002}) {
+		t.Fatalf("unexpected verified token claims: %+v", vt)
+	}
+
+	// Update allowed chats and refresh token: refreshed token must carry updated chats.
+	scopedChats = []int64{1001}
+	refResp, err := http.PostForm(ts.URL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {clientID},
+		"refresh_token": {tok.RefreshToken},
+	})
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if refResp.StatusCode != http.StatusOK {
+		t.Fatalf("refresh status=%d, want 200", refResp.StatusCode)
+	}
+	var tok2 tokenResponse
+	_ = json.NewDecoder(refResp.Body).Decode(&tok2)
+	refResp.Body.Close()
+	vt2, ok := srv.VerifyAccessTokenForRequest(req, tok2.AccessToken)
+	if !ok || !slices.Equal(vt2.Grant.AllowedChatIDs, []int64{1001}) {
+		t.Fatalf("refreshed token did not pick up updated chat scope: %+v", vt2)
+	}
+
+	// Idempotent replay of previous refresh token within leeway succeeds without revoking family.
+	graceResp, err := http.PostForm(ts.URL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {clientID},
+		"refresh_token": {tok.RefreshToken},
+	})
+	if err != nil {
+		t.Fatalf("grace replay: %v", err)
+	}
+	graceResp.Body.Close()
+	if graceResp.StatusCode != http.StatusOK {
+		t.Fatalf("grace replay status=%d, want 200", graceResp.StatusCode)
+	}
+
+	// Revoke underlying sub-API key: refresh must now fail.
+	keyAlive = false
+	revResp, err := http.PostForm(ts.URL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {clientID},
+		"refresh_token": {tok2.RefreshToken},
+	})
+	if err != nil {
+		t.Fatalf("revoked refresh: %v", err)
+	}
+	revResp.Body.Close()
+	if revResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("revoked key refresh status=%d, want 400", revResp.StatusCode)
+	}
+
+	// Ensure audit log never leaks secret values.
+	if strings.Contains(auditBuf.String(), "scoped-sub-key") || strings.Contains(auditBuf.String(), "admin-super-secret") {
+		t.Fatalf("audit log leaked credential: %s", auditBuf.String())
+	}
+}
+
+func TestOAuthStrictRotationReuseDetectionAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "oauth_state.json")
+
+	const publicURL = "https://btts.example.com"
+	srv1, err := New(Config{
+		PublicURL:             publicURL,
+		AdminPassword:         "secret-pass",
+		SigningSecret:         "fixed-signing-key",
+		StateFile:             statePath,
+		RefreshRotationLeeway: 0, // strict single-use rotation
+	})
+	if err != nil {
+		t.Fatalf("oauth.New: %v", err)
+	}
+	mux1 := http.NewServeMux()
+	srv1.RegisterRoutes(mux1)
+	ts1 := httptest.NewServer(mux1)
+
+	clientID, tok1 := runOAuthFlow(t, ts1, "secret-pass", "http://localhost:1234/cb", publicURL+"/mcp")
+	ts1.Close()
+
+	// Check persisted file permissions (0600).
+	info, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatalf("stat state file: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("state file perm=%o, want 0600", perm)
+	}
+
+	// Restart server with same state file and signing secret.
+	srv2, err := New(Config{
+		PublicURL:             publicURL,
+		AdminPassword:         "secret-pass",
+		SigningSecret:         "fixed-signing-key",
+		StateFile:             statePath,
+		RefreshRotationLeeway: 0,
+	})
+	if err != nil {
+		t.Fatalf("oauth.New reload: %v", err)
+	}
+	mux2 := http.NewServeMux()
+	srv2.RegisterRoutes(mux2)
+	ts2 := httptest.NewServer(mux2)
+	defer ts2.Close()
+
+	// First rotation succeeds.
+	r1, err := http.PostForm(ts2.URL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {clientID},
+		"refresh_token": {tok1.RefreshToken},
+	})
+	if err != nil || r1.StatusCode != http.StatusOK {
+		t.Fatalf("first refresh after reload failed: err=%v status=%v", err, r1)
+	}
+	var tok2 tokenResponse
+	_ = json.NewDecoder(r1.Body).Decode(&tok2)
+	r1.Body.Close()
+
+	// Replay of tok1 must fail AND revoke the entire family (so tok2 fails too).
+	replay, _ := http.PostForm(ts2.URL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {clientID},
+		"refresh_token": {tok1.RefreshToken},
+	})
+	replay.Body.Close()
+	if replay.StatusCode != http.StatusBadRequest {
+		t.Fatalf("replayed refresh status=%d, want 400", replay.StatusCode)
+	}
+
+	afterRevoke, _ := http.PostForm(ts2.URL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {clientID},
+		"refresh_token": {tok2.RefreshToken},
+	})
+	afterRevoke.Body.Close()
+	if afterRevoke.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected family revocation to reject tok2, got status=%d", afterRevoke.StatusCode)
+	}
+}
