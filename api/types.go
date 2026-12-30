@@ -93,7 +93,7 @@ func ResponseSearch(c fiber.Ctx, rawResp *types.SearchResponse) error {
 	for i, hit := range rawResp.Hits {
 		UserFullName := ""
 		ChatTitle := ""
-		user, err := database.GetUserInfo(c.RequestCtx(), hit.UserID)
+		user, err := database.GetUserInfo(c.Context(), hit.UserID)
 		if err != nil {
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return &fiber.Error{Code: fiber.StatusInternalServerError, Message: "Failed to retrieve user info"}
@@ -102,7 +102,7 @@ func ResponseSearch(c fiber.Ctx, rawResp *types.SearchResponse) error {
 		} else {
 			UserFullName = strings.TrimSpace(fmt.Sprintf("%s %s", user.FirstName, user.LastName))
 		}
-		chat, err := database.GetIndexChat(c.RequestCtx(), hit.ChatID)
+		chat, err := database.GetIndexChat(c.Context(), hit.ChatID)
 		if err != nil {
 			return &fiber.Error{Code: fiber.StatusInternalServerError, Message: "Failed to retrieve chat info"}
 		}
@@ -141,7 +141,7 @@ func ResponseDocuments(c fiber.Ctx, docs []*types.MessageDocument) error {
 	for i, doc := range docs {
 		userFullName := ""
 		chatTitle := ""
-		user, err := database.GetUserInfo(c.RequestCtx(), doc.UserID)
+		user, err := database.GetUserInfo(c.Context(), doc.UserID)
 		if err != nil {
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return &fiber.Error{Code: fiber.StatusInternalServerError, Message: "Failed to retrieve user info"}
@@ -150,7 +150,7 @@ func ResponseDocuments(c fiber.Ctx, docs []*types.MessageDocument) error {
 		} else {
 			userFullName = strings.TrimSpace(fmt.Sprintf("%s %s", user.FirstName, user.LastName))
 		}
-		chat, err := database.GetIndexChat(c.RequestCtx(), doc.ChatID)
+		chat, err := database.GetIndexChat(c.Context(), doc.ChatID)
 		if err != nil {
 			return &fiber.Error{Code: fiber.StatusInternalServerError, Message: "Failed to retrieve chat info"}
 		}

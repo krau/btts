@@ -43,10 +43,29 @@ type AppConfig struct {
 		}
 	}
 	Api struct {
-		Enable bool   `toml:"enable" mapstructure:"enable"`
-		Addr   string `toml:"addr" mapstructure:"addr"`
-		Key    string `toml:"key" mapstructure:"key"`
-	}
+		Enable     bool   `toml:"enable" mapstructure:"enable"`
+		Addr       string `toml:"addr" mapstructure:"addr"`
+		Key        string `toml:"key" mapstructure:"key"`
+		EnableDocs bool   `toml:"enable_docs" mapstructure:"enable_docs"`
+	} `toml:"api" mapstructure:"api"`
+	MCP struct {
+		Enable                     bool             `toml:"enable" mapstructure:"enable"`
+		Addr                       string           `toml:"addr" mapstructure:"addr"`
+		AuthToken                  string           `toml:"auth_token" mapstructure:"auth_token"`
+		AllowAPIKey                bool             `toml:"allow_api_key" mapstructure:"allow_api_key"`
+		Tokens                     []MCPTokenConfig `toml:"tokens" mapstructure:"tokens"`
+		TrustProxyHeaders          bool             `toml:"trust_proxy_headers" mapstructure:"trust_proxy_headers"`
+		Stateless                  bool             `toml:"stateless" mapstructure:"stateless"`
+		DisableLocalhostProtection bool             `toml:"disable_localhost_protection" mapstructure:"disable_localhost_protection"`
+		AuditLog                   string           `toml:"audit_log" mapstructure:"audit_log"`
+		DefaultSearchLimit         int              `toml:"default_search_limit" mapstructure:"default_search_limit"`
+		MaxSearchLimit             int              `toml:"max_search_limit" mapstructure:"max_search_limit"`
+		SnippetMaxRunes            int              `toml:"snippet_max_runes" mapstructure:"snippet_max_runes"`
+		DefaultContextBefore       int              `toml:"default_context_before" mapstructure:"default_context_before"`
+		DefaultContextAfter        int              `toml:"default_context_after" mapstructure:"default_context_after"`
+		MaxContextWindow           int              `toml:"max_context_window" mapstructure:"max_context_window"`
+		OAuth                      MCPOAuthConfig   `toml:"oauth" mapstructure:"oauth"`
+	} `toml:"mcp" mapstructure:"mcp"`
 	FileCache struct {
 		Disable bool   `toml:"disable" mapstructure:"disable"`
 		Dir     string `toml:"dir" mapstructure:"dir"`
@@ -122,6 +141,30 @@ type AppConfig struct {
 	} `toml:"agent" mapstructure:"agent"`
 }
 
+type MCPTokenConfig struct {
+	Name    string  `toml:"name" mapstructure:"name"`
+	Token   string  `toml:"token" mapstructure:"token"`
+	ChatIDs []int64 `toml:"chat_ids" mapstructure:"chat_ids"`
+	Master  bool    `toml:"master" mapstructure:"master"`
+}
+
+type MCPOAuthConfig struct {
+	Enable                bool          `toml:"enable" mapstructure:"enable"`
+	PublicURL             string        `toml:"public_url" mapstructure:"public_url"`
+	AdminPassword         string        `toml:"admin_password" mapstructure:"admin_password"`
+	SigningSecret         string        `toml:"signing_secret" mapstructure:"signing_secret"`
+	StateFile             string        `toml:"state_file" mapstructure:"state_file"`
+	DisableDCR            bool          `toml:"disable_dcr" mapstructure:"disable_dcr"`
+	AllowedChats          []int64       `toml:"allowed_chats" mapstructure:"allowed_chats"`
+	AllowAPIKeyLogin      bool          `toml:"allow_api_key_login" mapstructure:"allow_api_key_login"`
+	AccessTokenTTL        time.Duration `toml:"access_token_ttl" mapstructure:"access_token_ttl"`
+	RefreshTokenTTL       time.Duration `toml:"refresh_token_ttl" mapstructure:"refresh_token_ttl"`
+	RefreshRotationLeeway time.Duration `toml:"refresh_rotation_leeway" mapstructure:"refresh_rotation_leeway"`
+	StaticClientID        string        `toml:"static_client_id" mapstructure:"static_client_id"`
+	StaticClientSecret    string        `toml:"static_client_secret" mapstructure:"static_client_secret"`
+	StaticRedirectURIs    []string      `toml:"static_redirect_uris" mapstructure:"static_redirect_uris"`
+}
+
 var C AppConfig
 
 const maxConfiguredVideoFrames = 8
@@ -177,6 +220,40 @@ func Init() {
 	viper.SetDefault("enrich.documents.pdftotext", "pdftotext")
 	viper.SetDefault("enrich.documents.max_size_mb", 20)
 	viper.SetDefault("enrich.documents.max_chars", 12000)
+	viper.SetDefault("api.enable", false)
+	viper.SetDefault("api.addr", "")
+	viper.SetDefault("api.key", "")
+	viper.SetDefault("api.enable_docs", false)
+
+	viper.SetDefault("mcp.enable", false)
+	viper.SetDefault("mcp.addr", "")
+	viper.SetDefault("mcp.auth_token", "")
+	viper.SetDefault("mcp.allow_api_key", true)
+	viper.SetDefault("mcp.trust_proxy_headers", false)
+	viper.SetDefault("mcp.stateless", false)
+	viper.SetDefault("mcp.disable_localhost_protection", false)
+	viper.SetDefault("mcp.audit_log", "")
+	viper.SetDefault("mcp.default_search_limit", 10)
+	viper.SetDefault("mcp.max_search_limit", 50)
+	viper.SetDefault("mcp.snippet_max_runes", 240)
+	viper.SetDefault("mcp.default_context_before", 2)
+	viper.SetDefault("mcp.default_context_after", 2)
+	viper.SetDefault("mcp.max_context_window", 10)
+	viper.SetDefault("mcp.oauth.enable", false)
+	viper.SetDefault("mcp.oauth.public_url", "")
+	viper.SetDefault("mcp.oauth.admin_password", "")
+	viper.SetDefault("mcp.oauth.signing_secret", "")
+	viper.SetDefault("mcp.oauth.state_file", "")
+	viper.SetDefault("mcp.oauth.disable_dcr", false)
+	viper.SetDefault("mcp.oauth.allowed_chats", []int64{})
+	viper.SetDefault("mcp.oauth.allow_api_key_login", true)
+	viper.SetDefault("mcp.oauth.access_token_ttl", "1h")
+	viper.SetDefault("mcp.oauth.refresh_token_ttl", "720h")
+	viper.SetDefault("mcp.oauth.refresh_rotation_leeway", "3m")
+	viper.SetDefault("mcp.oauth.static_client_id", "")
+	viper.SetDefault("mcp.oauth.static_client_secret", "")
+	viper.SetDefault("mcp.oauth.static_redirect_uris", []string{})
+
 	viper.SetDefault("agent.enable", false)
 	viper.SetDefault("agent.provider", "gemini")
 	viper.SetDefault("agent.model", "gemini-flash-latest")
@@ -273,6 +350,49 @@ func normalize() {
 	}
 	if enrich.Documents.MaxChars <= 0 {
 		enrich.Documents.MaxChars = 12000
+	}
+	mcpCfg := &C.MCP
+	if mcpCfg.DefaultSearchLimit <= 0 {
+		mcpCfg.DefaultSearchLimit = 10
+	}
+	if mcpCfg.MaxSearchLimit <= 0 {
+		mcpCfg.MaxSearchLimit = 50
+	}
+	if mcpCfg.MaxSearchLimit > 100 {
+		mcpCfg.MaxSearchLimit = 100
+	}
+	if mcpCfg.DefaultSearchLimit > mcpCfg.MaxSearchLimit {
+		mcpCfg.DefaultSearchLimit = mcpCfg.MaxSearchLimit
+	}
+	if mcpCfg.SnippetMaxRunes <= 0 {
+		mcpCfg.SnippetMaxRunes = 240
+	}
+	if mcpCfg.MaxContextWindow <= 0 {
+		mcpCfg.MaxContextWindow = 10
+	}
+	if mcpCfg.MaxContextWindow > 25 {
+		mcpCfg.MaxContextWindow = 25
+	}
+	if mcpCfg.DefaultContextBefore < 0 {
+		mcpCfg.DefaultContextBefore = 0
+	}
+	if mcpCfg.DefaultContextBefore > mcpCfg.MaxContextWindow {
+		mcpCfg.DefaultContextBefore = mcpCfg.MaxContextWindow
+	}
+	if mcpCfg.DefaultContextAfter < 0 {
+		mcpCfg.DefaultContextAfter = 0
+	}
+	if mcpCfg.DefaultContextAfter > mcpCfg.MaxContextWindow {
+		mcpCfg.DefaultContextAfter = mcpCfg.MaxContextWindow
+	}
+	if mcpCfg.OAuth.AccessTokenTTL <= 0 {
+		mcpCfg.OAuth.AccessTokenTTL = time.Hour
+	}
+	if mcpCfg.OAuth.RefreshTokenTTL <= 0 {
+		mcpCfg.OAuth.RefreshTokenTTL = 30 * 24 * time.Hour
+	}
+	if mcpCfg.OAuth.RefreshRotationLeeway < 0 {
+		log.Fatal("mcp.oauth.refresh_rotation_leeway must be >= 0")
 	}
 	agent := &C.Agent
 	if agent.Provider == "" {

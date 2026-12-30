@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"time"
 
 	"github.com/charmbracelet/log"
@@ -14,6 +15,7 @@ import (
 	"github.com/krau/btts/config"
 	"github.com/krau/btts/database"
 	"github.com/krau/btts/engine"
+	"github.com/krau/btts/internal/mcpserver"
 	"github.com/krau/btts/service/agent"
 	"github.com/krau/btts/service/enrich"
 	"github.com/krau/btts/userclient"
@@ -90,9 +92,80 @@ func run() error {
 		}()
 	}
 
-	if config.C.Api.Enable {
-		api.Serve(config.C.Api.Addr)
-		log.Infof("API server started at %s", config.C.Api.Addr)
+	mcpRuntime, err := mcpserver.BuildRuntime(config.C, searcher, mcpserver.DatabaseStore{}, Version)
+	if err != nil {
+		return fmt.Errorf("initialize mcp server: %w", err)
 	}
-	return bot.Start(ctx)
+	if mcpRuntime != nil {
+		defer func() {
+			if err := mcpRuntime.Close(); err != nil {
+				logger.Errorf("Failed to close MCP audit log: %v", err)
+			}
+		}()
+		if !mcpRuntime.Auth.HasStaticOrOAuthCredentials() {
+			logger.Warn("MCP enabled with database sub-API keys only; requests without a valid scoped Bearer API key will be rejected with 401")
+		}
+		if mcpRuntime.OAuth != nil && strings.TrimSpace(config.C.MCP.OAuth.PublicURL) == "" {
+			logger.Warn("MCP OAuth enabled without mcp.oauth.public_url; set public_url in production behind reverse proxies")
+		}
+	}
+
+	var httpShutdown func(context.Context) error
+	var httpErrCh <-chan error
+
+	switch {
+	case config.C.Api.Enable && mcpRuntime != nil && strings.TrimSpace(config.C.MCP.Addr) == "":
+		srv, err := api.ServeWithMux(config.C.Api.Addr, mcpRuntime.RegisterRoutes)
+		if err != nil {
+			return fmt.Errorf("start API+MCP server: %w", err)
+		}
+		httpShutdown = srv.Shutdown
+		httpErrCh = srv.Err()
+		log.Infof("API + MCP server started at %s (mcp=/mcp, auth=%s, docs=%t)", config.C.Api.Addr, mcpRuntime.AuthSummary(), config.C.Api.EnableDocs)
+	default:
+		if config.C.Api.Enable {
+			api.Serve(config.C.Api.Addr)
+			log.Infof("API server started at %s (docs=%t)", config.C.Api.Addr, config.C.Api.EnableDocs)
+		}
+		if mcpRuntime != nil {
+			srv, err := mcpRuntime.ServeStandalone(config.C.MCP.Addr)
+			if err != nil {
+				return fmt.Errorf("start MCP server: %w", err)
+			}
+			httpShutdown = srv.Shutdown
+			httpErrCh = srv.Err()
+			log.Infof("MCP server started at %s (endpoint=/mcp, auth=%s)", config.C.MCP.Addr, mcpRuntime.AuthSummary())
+		}
+	}
+
+	// LIFO defer order: drain and stop the HTTP server completely BEFORE mcpRuntime.Close()
+	// closes the audit log file.
+	if httpShutdown != nil {
+		defer func() {
+			shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancelShutdown()
+			if err := httpShutdown(shutdownCtx); err != nil {
+				logger.Errorf("Failed to shut down HTTP server cleanly: %v", err)
+			}
+		}()
+	}
+
+	serveErrCh := make(chan error, 1)
+	if httpErrCh != nil {
+		go func() {
+			if err, ok := <-httpErrCh; ok && err != nil {
+				serveErrCh <- fmt.Errorf("http server failed: %w", err)
+				logger.Errorf("HTTP server exited unexpectedly: %v", err)
+				cancel()
+			}
+		}()
+	}
+
+	err = bot.Start(ctx)
+	select {
+	case sErr := <-serveErrCh:
+		return sErr
+	default:
+		return err
+	}
 }
