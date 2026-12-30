@@ -296,12 +296,12 @@ max_context_window = 10
 [mcp.oauth]
 enable = false
 public_url = ""
-# 留空时默认回退到 mcp.auth_token 或 api.key
+# 留空时默认回退到 mcp.auth_token；开启 allow_api_key 时也可回退到 api.key
 admin_password = ""
 signing_secret = ""
 state_file = "data/mcp_oauth_state.json"
 disable_dcr = false
-# 允许在 OAuth 授权页直接输入 /addapikey 子 Key 或 [[mcp.tokens]] 颁发受限会话
+# 允许在 OAuth 授权页输入受限的 /addapikey 子 Key 或非 master 的 [[mcp.tokens]] 颁发受限会话
 allow_api_key_login = true
 # allowed_chats = []
 refresh_rotation_leeway = "3m"
