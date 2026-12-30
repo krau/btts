@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -92,13 +93,14 @@ func (w *reportingWriter) Write(p []byte) (int, error) {
 }
 
 type rotatingFileWriter struct {
-	mu         sync.Mutex
-	path       string
-	maxBytes   int64
-	maxBackups int
-	file       *os.File
-	size       int64
-	closed     bool
+	mu               sync.Mutex
+	path             string
+	maxBytes         int64
+	maxBackups       int
+	file             *os.File
+	size             int64
+	closed           bool
+	nextRotateRetry  time.Time
 }
 
 func newRotatingFileWriter(path string, maxBytes int64, maxBackups int) (*rotatingFileWriter, error) {
@@ -127,9 +129,23 @@ func (w *rotatingFileWriter) Write(p []byte) (int, error) {
 	if w.closed {
 		return 0, os.ErrClosed
 	}
-	if w.size > 0 && w.size+int64(len(p)) > w.maxBytes {
-		if err := w.rotateLocked(); err != nil {
+	if w.file == nil {
+		f, size, err := openSafeRegularAppend(w.path)
+		if err != nil {
 			return 0, err
+		}
+		w.file = f
+		w.size = size
+	}
+	if w.size > 0 && w.size+int64(len(p)) > w.maxBytes && time.Now().After(w.nextRotateRetry) {
+		if err := w.rotateLocked(); err != nil {
+			// Back off retry on persistent filesystem errors rather than hammering disk on every write.
+			w.nextRotateRetry = time.Now().Add(30 * time.Second)
+			if w.file == nil {
+				return 0, err
+			}
+		} else {
+			w.nextRotateRetry = time.Time{}
 		}
 	}
 	n, err := w.file.Write(p)
@@ -142,27 +158,42 @@ func (w *rotatingFileWriter) rotateLocked() error {
 		_ = w.file.Close()
 		w.file = nil
 	}
+	var rotErr error
 	if w.maxBackups == 0 {
-		_ = os.Remove(w.path)
+		if err := os.Remove(w.path); err != nil && !os.IsNotExist(err) {
+			rotErr = fmt.Errorf("remove audit log %q: %w", w.path, err)
+		}
 	} else {
 		oldest := fmt.Sprintf("%s.%d", w.path, w.maxBackups)
-		_ = os.Remove(oldest)
-		for i := w.maxBackups - 1; i >= 1; i-- {
+		if err := os.Remove(oldest); err != nil && !os.IsNotExist(err) {
+			rotErr = fmt.Errorf("remove oldest audit backup %q: %w", oldest, err)
+		}
+		for i := w.maxBackups - 1; i >= 1 && rotErr == nil; i-- {
 			src := fmt.Sprintf("%s.%d", w.path, i)
 			dst := fmt.Sprintf("%s.%d", w.path, i+1)
 			if _, err := os.Lstat(src); err == nil {
-				_ = os.Rename(src, dst)
+				if err := os.Rename(src, dst); err != nil {
+					rotErr = fmt.Errorf("rotate audit backup %q -> %q: %w", src, dst, err)
+				}
 			}
 		}
-		_ = os.Rename(w.path, fmt.Sprintf("%s.1", w.path))
+		if rotErr == nil {
+			if err := os.Rename(w.path, fmt.Sprintf("%s.1", w.path)); err != nil && !os.IsNotExist(err) {
+				rotErr = fmt.Errorf("rotate audit log %q: %w", w.path, err)
+			}
+		}
 	}
-	f, size, err := openSafeRegularAppend(w.path)
-	if err != nil {
-		return err
+	// Always reopen w.path so subsequent writes never hit a nil *os.File even if rename failed.
+	f, size, openErr := openSafeRegularAppend(w.path)
+	if openErr != nil {
+		if rotErr != nil {
+			return fmt.Errorf("%w (reopen failed: %v)", rotErr, openErr)
+		}
+		return openErr
 	}
 	w.file = f
 	w.size = size
-	return nil
+	return rotErr
 }
 
 func (w *rotatingFileWriter) Close() error {
